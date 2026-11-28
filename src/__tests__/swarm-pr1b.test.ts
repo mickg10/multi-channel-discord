@@ -9,7 +9,7 @@ import { Subscriptions } from '../subscriptions.js'
 import { SwarmChannels, type ChannelClientLike, type GuildChannelLike, type GuildLike } from '../swarm-channels.js'
 import { SwarmConfig } from '../swarm-config.js'
 import { SwarmJournal } from '../swarm-journal.js'
-import { createWsHandlers, knownSwarm, sendRulesForSwarm, type WsDeps, type WsLike } from '../ws.js'
+import { createWsHandlers, formatRulesForSwarm, knownSwarm, sendRulesForSwarm, type WsDeps, type WsLike } from '../ws.js'
 
 const dirs: string[] = []
 function tempDir(): string {
@@ -264,7 +264,7 @@ describe('PR1b SwarmChannels provisioning, overflow, and adoption refusal', () =
     guild.addChannel({ id: 'bus', name: 'general' })
 
     const sessions = new SessionManager()
-    const deliveredRules: Array<{ name: string; chatId?: string }> = []
+    const deliveredRules: Array<{ name: string; chatId?: string; channel?: string; content?: string }> = []
     let rulesSeen = new Set<string>()
     let sc!: SwarmChannels
     const deps: WsDeps = {
@@ -280,7 +280,7 @@ describe('PR1b SwarmChannels provisioning, overflow, and adoption refusal', () =
       swarmJournal: new SwarmJournal(),
       swarmGeneralChannel: s => sc.generalChannelId(s),
       rules: () => ({
-        text: 'be nice',
+        text: '5. Questions go with to="human" in **#human-questions**.\n\n(rules v1 — also in the #general topic)',
         seen: n => rulesSeen.has(n),
         markSeen: n => { rulesSeen.add(n) },
       }),
@@ -296,6 +296,18 @@ describe('PR1b SwarmChannels provisioning, overflow, and adoption refusal', () =
     const handlers = createWsHandlers(deps)
     await sc.onClientReady(guild.asGuildLike())
 
+    // Default swarm keeps channel="rules" and #human-questions verbatim!
+    const defFrames: Record<string, unknown>[] = []
+    const wsDef: WsLike = {
+      data: { sessionName: null, sendCallback: null },
+      send(raw) { defFrames.push(JSON.parse(raw) as Record<string, unknown>) },
+    }
+    handlers.message(wsDef, JSON.stringify({ type: 'register', name: 'claude@mac:def', swarm: 'agents', projectPath: '/src' }))
+    const defRule = defFrames.find(f => f.type === 'message' && (f.meta as Record<string, string>)?.from === 'router')
+    expect((defRule?.meta as Record<string, string>)?.channel).toBe('rules')
+    expect(String(defRule?.content)).toContain('#human-questions')
+    expect(String(defRule?.content)).toContain('the #general topic')
+
     // Add swarm "test1" via hot reload
     writeFileSync(cfgFile, JSON.stringify({ swarms: { cfd: {}, test1: {} } }))
     const t = new Date(Date.now() + 5000)
@@ -310,19 +322,28 @@ describe('PR1b SwarmChannels provisioning, overflow, and adoption refusal', () =
       send(raw) {
         const f = JSON.parse(raw) as Record<string, unknown>
         frames.push(f)
-        if (f.type === 'message' && (f.meta as Record<string, string>)?.channel === 'rules') {
-          deliveredRules.push({ name: 'claude@mac:test1/src', chatId: (f.meta as Record<string, string>).chat_id })
+        if (f.type === 'message' && (f.meta as Record<string, string>)?.from === 'router') {
+          const meta = f.meta as Record<string, string>
+          deliveredRules.push({ name: 'claude@mac:test1/src', chatId: meta.chat_id, channel: meta.channel, content: String(f.content) })
         }
       },
     }
     handlers.message(ws, JSON.stringify({ type: 'register', name: 'claude@mac:src', generated: true, swarm: 'test1', projectPath: '/src' }))
     expect(rulesSeen.has('claude@mac:test1/src')).toBe(false)
 
-    // Reload triggers provisioning -> test1 becomes ready & deferred rules arrive with test1:general chat_id!
+    // Reload triggers provisioning -> test1 becomes ready & deferred rules arrive with channel="general", test1:general chat_id, and test1:human text!
     await sc.onConfigReload(async () => guild.asGuildLike(), diff)
     expect(sc.isSwarmReady('test1')).toBe(true)
     expect(rulesSeen.has('claude@mac:test1/src')).toBe(true)
-    expect(deliveredRules).toEqual([{ name: 'claude@mac:test1/src', chatId: sc.generalChannelId('test1') }])
+    expect(deliveredRules).toHaveLength(1)
+    expect(deliveredRules[0]).toEqual({
+      name: 'claude@mac:test1/src',
+      chatId: sc.generalChannelId('test1'),
+      channel: 'general',
+      content: '5. Questions go with to="human" in **test1:human**.\n\n(rules v1 — also in the test1:general topic)',
+    })
+    expect(formatRulesForSwarm('see #human-questions', 'default')).toBe('see #human-questions')
+    expect(formatRulesForSwarm('see #human-questions', 'cfd')).toBe('see cfd:human')
   })
 })
 
