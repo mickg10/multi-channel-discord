@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'no
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AgentChannels } from '../agent-channels.js'
+import { AGENT_CHANNEL_DELAY_MS, AgentChannels } from '../agent-channels.js'
 import { Inboxes } from '../inboxes.js'
 import { NAME_LEASE_MS, NameLeases } from '../name-leases.js'
 import { Claims, NodeRegistry } from '../nodes.js'
@@ -307,7 +307,7 @@ describe('PR1a protected aliases & candidates', () => {
     return agentChannels.maintain({
       async ensure(info) { ensured.push(info.name); return `ch-${ensured.length}` },
       async update() {},
-    }, () => true, Date.now() + 120_000).then(() => {
+    }, () => true, Date.now() + AGENT_CHANNEL_DELAY_MS + 1_000).then(() => {
       expect(ensured).toContain('claude@mac:ops-fixer')
       expect(ensured).toContain('claude@mac:worker')
       expect(ensured).not.toContain('claude@mac:cfd-master')

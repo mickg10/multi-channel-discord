@@ -17,7 +17,7 @@ import { SwarmJournal } from './swarm-journal.js'
 import { SwarmChannels, type ChannelClientLike, type GuildLike } from './swarm-channels.js'
 import { identityKey } from './inboxes.js'
 import { Activity, Conversations, CostClasses, HumanMail, Unread, WakeBudget } from './wake.js'
-import { AgentChannels } from './agent-channels.js'
+import { AgentChannels, AGENT_CHANNEL_DELAY_MS, AGENT_CHANNEL_IDLE_MS } from './agent-channels.js'
 import type { WsData, WsLike } from './ws.js'
 import { PidManager } from './pid.js'
 import { registerSlashCommands, handleSlashCommand, handleAutocomplete, updateSkillCommands, isSkillCommand } from './slash-commands.js'
@@ -181,7 +181,19 @@ for (const pair of (process.env.DISCORD_CHANNEL_OWNERS ?? '').split(',')) {
   if (id && owner) channelOwners.set(id, owner)
 }
 
-const agentChannels = new AgentChannels(STATE_DIR, Date.now(), channelOwners)
+function parsePositiveNumber(raw: string | undefined): number | undefined {
+  if (!raw?.trim()) return undefined
+  const n = Number(raw.trim())
+  return Number.isFinite(n) && n > 0 ? n : undefined
+}
+const agentChannelDelayMs = parsePositiveNumber(process.env.DISCORD_AGENT_CHANNEL_DELAY_MS) ?? AGENT_CHANNEL_DELAY_MS
+const agentChannelIdleDays = parsePositiveNumber(process.env.DISCORD_AGENT_CHANNEL_IDLE_DAYS)
+const agentChannelIdleMs = parsePositiveNumber(process.env.DISCORD_AGENT_CHANNEL_IDLE_MS)
+  ?? (agentChannelIdleDays !== undefined ? Math.round(agentChannelIdleDays * 24 * 60 * 60_000) : AGENT_CHANNEL_IDLE_MS)
+const agentChannels = new AgentChannels(STATE_DIR, Date.now(), channelOwners, {
+  delayMs: agentChannelDelayMs,
+  idleMs: agentChannelIdleMs,
+})
 
 // Remote MCP over the bus: git-declared registry (MCP_REGISTRY or state dir), runtime in state dir.
 // A missing registry file = feature present but empty (mcp_list returns []); a malformed file
@@ -315,6 +327,7 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   dispatcher: process.env.DISCORD_DISPATCHER || undefined,
   channelOwners,
   get agentChannels() { return isBusOrSwarmActive() ? agentChannels : undefined },
+  get agentChannelOps() { return isBusOrSwarmActive() ? agentChannelOps : undefined },
   staggerMs: parseInt(process.env.DISCORD_ALL_STAGGER_MS ?? '0', 10),
   onRoutingError: (message: string) => { routeError = message },
   onRouteNote: (message: string) => { routeNote = message },

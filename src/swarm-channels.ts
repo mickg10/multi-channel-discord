@@ -17,7 +17,7 @@ import type { ChannelOps } from './ws.js'
 
 export const ACTIVE_AGENT_CATEGORY = 'Agents'
 export const ARCHIVED_AGENT_CATEGORY = 'Agents (archived)'
-export const MAX_CHANNELS_PER_CATEGORY = 50
+export const MAX_CHANNELS_PER_CATEGORY = 48
 
 export interface GuildChannelLike {
   readonly id: string
@@ -436,14 +436,14 @@ export class SwarmChannels {
     return created.id
   }
 
-  /** Shared locked overflow picker: picks an existing `<base>` or `<base> N` category with < 50 children,
+  /** Shared locked overflow picker: picks an existing `<base>` or `<base> N` category with < 48 children,
    *  or creates the next overflow category. */
   pickOrCreateCategory(guild: GuildLike, baseName: string, currentParentId?: string | null): Promise<string> {
     return this.withOverflowLock(() => this.pickOrCreateCategoryUnlocked(guild, baseName, currentParentId))
   }
 
   /** Holds the shared overflow lock across both category picking and channel creation/edit so concurrent
-   *  callers observe updated child counts and overflow accurately at 50 channels. */
+   *  callers observe updated child counts and overflow accurately at 48 channels. */
   withCategorySlot<T>(
     guild: GuildLike,
     baseName: string,
@@ -904,7 +904,7 @@ export class SwarmChannels {
         return created.id
       },
 
-      update: async (id, info, archived) => {
+      update: async (id, info, archived, archiveNote) => {
         const swarm = info.swarm ?? DEFAULT_SWARM
         if (swarm !== DEFAULT_SWARM && !this.isSwarmReady(swarm)) {
           throw new Error('swarm_not_ready')
@@ -923,8 +923,10 @@ export class SwarmChannels {
           const updated = await channel.edit!({
             name,
             parent,
-            topic: agentChannelTopic(info),
-            reason: archived ? 'agent-bus idle direct channel archive' : 'agent-bus direct channel registration',
+            topic: agentChannelTopic(info, archived, archiveNote),
+            reason: archived
+              ? (archiveNote ? `agent-bus direct channel archive: ${archiveNote}` : 'agent-bus idle direct channel archive')
+              : 'agent-bus direct channel registration',
           })
           guild.channels.cache.set?.(id, updated)
           if (swarm !== DEFAULT_SWARM) this.lastSeenSwarm.set(id, swarm)

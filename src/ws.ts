@@ -23,7 +23,7 @@ import type { WsMcpOp, PluginToRouterMessage, WsRegistered, WsRenamed, WsError, 
 import type { SessionManager, ProjectHistory } from './sessions.js'
 import type { ChannelOwner, Subscriptions } from './subscriptions.js'
 import type { NodeRegistry, Claims } from './nodes.js'
-import type { AgentChannelRegistration, AgentChannels } from './agent-channels.js'
+import { agentChannelTopic, type AgentChannelOps, type AgentChannelRegistration, type AgentChannels } from './agent-channels.js'
 import { BUS_ALIAS_MAX, isBusAlias } from './bus-alias.js'
 import { DEFAULT_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-config.js'
 import { holderKey, type SwarmJournal } from './swarm-journal.js'
@@ -109,6 +109,7 @@ export interface WsDeps {
   readonly subs?: Subscriptions
   readonly channelOps?: ChannelOps
   readonly agentChannels?: AgentChannels
+  readonly agentChannelOps?: AgentChannelOps
   /** Durable per-agent inboxes and node-owned (headless) agents. */
   readonly inboxes?: Inboxes
   readonly nodes?: NodeRegistry
@@ -3309,7 +3310,27 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
       sendToolResult(ws, msg.requestId, false, 'cross_swarm')
       return
     }
-    if (directChannelOwner(deps, ch.id)) {
+    const directOwner = directChannelOwner(deps, ch.id)
+    if (directOwner) {
+      if (msg.type === 'channelArchive' && admin && !deps.channelOwners?.has(ch.id) && deps.agentChannels?.owner(ch.id)) {
+        const archiveReason = `archived by ${caller}`
+        const directOps: Pick<AgentChannelOps, 'update'> = deps.agentChannelOps ?? {
+          async update(id, info, archived, archiveNote) {
+            if (archived && ops.archive) await ops.archive(id, agentChannelTopic(info, true, archiveNote), info.swarm)
+          },
+        }
+        const archived = await deps.agentChannels.archiveNow(ch.id, directOps, archiveReason, {
+          stayArchivedWhileOnline: onlineBusAgent(deps, directOwner),
+        })
+        if (!archived) {
+          sendToolResult(ws, msg.requestId, false, 'direct_channel_managed')
+          return
+        }
+        const notice = `ARCHIVED by ${caller} — direct channel for ${directOwner} (will unarchive if agent returns)`
+        sendToDiscord(deps.client, ch.id, `**${notice}**`)
+        sendToolResult(ws, msg.requestId, true, JSON.stringify({ ...ch, archived: true, directOwner }))
+        return
+      }
       sendToolResult(ws, msg.requestId, false, 'direct_channel_managed')
       return
     }
