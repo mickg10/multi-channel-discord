@@ -2,10 +2,15 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export const AGENT_CHANNEL_DELAY_MS = 60_000
+export const AGENT_CHANNEL_DELAY_MS = 10 * 60_000
 export const AGENT_CHANNEL_IDLE_MS = 7 * 24 * 60 * 60_000
 const SWEEP_MS = 24 * 60 * 60_000
 const MAX_AGENT_CHANNELS = 100
+
+export interface AgentChannelsOptions {
+  readonly delayMs?: number
+  readonly idleMs?: number
+}
 
 export interface AgentChannelRegistration {
   name: string
@@ -16,7 +21,7 @@ export interface AgentChannelRegistration {
 
 export interface AgentChannelOps {
   ensure(info: AgentChannelRegistration): Promise<string>
-  update(id: string, info: AgentChannelRegistration, archived: boolean): Promise<void>
+  update(id: string, info: AgentChannelRegistration, archived: boolean, archiveNote?: string): Promise<void>
 }
 
 interface ChannelState extends AgentChannelRegistration {
@@ -25,6 +30,8 @@ interface ChannelState extends AgentChannelRegistration {
   appliedName: string
   appliedTopic?: string
   appliedSwarm?: string
+  archiveNote?: string
+  manuallyArchived?: boolean
 }
 
 interface Candidate {
@@ -39,9 +46,28 @@ export function agentChannelSlug(owner: string, collision = false): string {
   return 'a-' + slug.slice(0, 90)
 }
 
-export function agentChannelTopic(info: AgentChannelRegistration): string {
+export function formatIdleDuration(idleMs: number): string {
+  const dayMs = 24 * 60 * 60_000
+  const hourMs = 60 * 60_000
+  if (idleMs >= dayMs && idleMs % dayMs === 0) return `offline >${idleMs / dayMs}d`
+  if (idleMs >= hourMs && idleMs % hourMs === 0) return `offline >${idleMs / hourMs}h`
+  const secs = Math.max(1, Math.round(idleMs / 1000))
+  return `offline >${secs}s`
+}
+
+export function agentChannelTopic(info: AgentChannelRegistration, archived = false, archiveNote?: string): string {
   const label = (value?: string) => typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,62}$/i.test(value) ? value : 'unknown'
-  return `Direct line to ${info.name} (${label(info.kind)}, ${label(info.host)})`
+  const base = `Direct line to ${info.name} (${label(info.kind)}, ${label(info.host)})`
+  if (!archived) return base
+  const note = archiveNote?.trim() || 'archived'
+  return `${base} — ARCHIVED (${note})`.slice(0, 1000)
+}
+
+function isMissingChannelError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: unknown; status?: unknown; message?: unknown }
+  if (e.code === 10003 || e.code === '10003' || e.status === 404) return true
+  return typeof e.message === 'string' && /unknown channel|direct channel is unavailable/i.test(e.message)
 }
 
 export class AgentChannels {
@@ -51,10 +77,24 @@ export class AgentChannels {
   private readonly pendingArchives = new Set<string>()
   private readonly ownersFile?: string
   private readonly stateFile?: string
+  private readonly delayMs: number
+  private readonly idleMs: number
   private nextSweep = 0
   private busy = false
+  private activeWork: Promise<void> | null = null
 
-  constructor(stateDir?: string, now = Date.now(), private readonly configuredOwners?: ReadonlyMap<string, string>) {
+  constructor(
+    stateDir?: string,
+    now = Date.now(),
+    private readonly configuredOwners?: ReadonlyMap<string, string>,
+    options?: AgentChannelsOptions,
+  ) {
+    this.delayMs = options?.delayMs !== undefined && Number.isFinite(options.delayMs) && options.delayMs >= 0
+      ? options.delayMs
+      : AGENT_CHANNEL_DELAY_MS
+    this.idleMs = options?.idleMs !== undefined && Number.isFinite(options.idleMs) && options.idleMs > 0
+      ? options.idleMs
+      : AGENT_CHANNEL_IDLE_MS
     if (!stateDir) return
     this.ownersFile = join(stateDir, 'agent-channels.json')
     this.stateFile = join(stateDir, 'agent-channel-activity.json')
@@ -95,8 +135,9 @@ export class AgentChannels {
     const id = this.channelFor(info.name)
     if (id) {
       const state = this.states.get(id)!
+      const { manuallyArchived: _m, archiveNote: _a, ...rest } = state
       this.states.set(id, {
-        ...state,
+        ...rest,
         kind: info.kind ?? state.kind,
         host: info.host ?? state.host,
         ...(info.swarm !== undefined && { swarm: info.swarm }),
@@ -114,7 +155,9 @@ export class AgentChannels {
     this.candidates.delete(name)
     const id = this.channelFor(name)
     if (id) {
-      this.states.get(id)!.lastSeen = now
+      const state = this.states.get(id)!
+      const { manuallyArchived: _m, ...rest } = state
+      this.states.set(id, { ...rest, lastSeen: now })
       this.save(this.stateFile, this.states)
     }
   }
@@ -149,42 +192,127 @@ export class AgentChannels {
     return n
   }
 
+  async archiveNow(
+    id: string,
+    ops: Pick<AgentChannelOps, 'update'>,
+    note: string,
+    opts?: { readonly stayArchivedWhileOnline?: boolean },
+  ): Promise<{ owner: string; swarm: string } | null> {
+    while (this.activeWork) await this.activeWork
+    if (this.configuredOwners?.has(id)) return null
+    const owner = this.bindings.get(id)
+    const state = this.states.get(id)
+    if (!owner || !state) return null
+    this.busy = true
+    let release!: () => void
+    this.activeWork = new Promise<void>(resolve => { release = resolve })
+    try {
+      const swarm = state.swarm ?? 'default'
+      const info: AgentChannelRegistration = { ...state, name: owner }
+      const archiveNote = note.trim() || 'archived by admin'
+      const topic = agentChannelTopic(info, true, archiveNote)
+      await ops.update(id, info, true, archiveNote)
+      const current = this.states.get(id) ?? state
+      const { manuallyArchived: _m, ...rest } = current
+      this.states.set(id, {
+        ...rest,
+        archived: true,
+        archiveNote,
+        ...(opts?.stayArchivedWhileOnline && { manuallyArchived: true }),
+        appliedName: owner,
+        appliedTopic: topic,
+        appliedSwarm: swarm,
+      })
+      this.save(this.stateFile, this.states)
+      this.pendingArchives.delete(id)
+      return { owner, swarm }
+    } finally {
+      this.busy = false
+      this.activeWork = null
+      release()
+    }
+  }
+
   async maintain(ops: AgentChannelOps, isOnline: (name: string) => boolean, now = Date.now()): Promise<void> {
     if (this.busy) return
     this.busy = true
+    let release!: () => void
+    this.activeWork = new Promise<void>(resolve => { release = resolve })
     try {
+      const sweepInterval = Math.min(SWEEP_MS, this.idleMs)
       const sweep = now >= this.nextSweep
-      if (sweep) this.nextSweep = now + SWEEP_MS
-      for (const [id, state] of this.states) {
+      if (sweep) this.nextSweep = now + sweepInterval
+      for (const [id, state] of [...this.states]) {
         if (this.configuredOwners?.has(id)) continue
-        const owner = this.bindings.get(id)!
+        const owner = this.bindings.get(id)
+        if (!owner) continue
         const online = isOnline(owner)
         if (online && sweep) {
           state.lastSeen = now
           this.save(this.stateFile, this.states)
         }
         if (online) this.pendingArchives.delete(id)
-        else if (sweep && !state.archived && now - state.lastSeen >= AGENT_CHANNEL_IDLE_MS) this.pendingArchives.add(id)
+        else if (!state.archived && now - state.lastSeen >= this.idleMs) this.pendingArchives.add(id)
         // A failed Discord update remains due on the next maintenance tick.
-        const archived = !online && (state.archived || this.pendingArchives.has(id))
+        const archived = online ? Boolean(state.manuallyArchived) : (state.archived || this.pendingArchives.has(id))
         const swarm = state.swarm ?? 'default'
         const info = { ...state, name: owner }
-        const topic = agentChannelTopic(info)
+        const archiveNote = archived ? (state.archiveNote ?? formatIdleDuration(this.idleMs)) : undefined
+        const topic = agentChannelTopic(info, archived, archiveNote)
         if (state.appliedName === owner && state.appliedTopic === topic && state.archived === archived && (state.appliedSwarm ?? 'default') === swarm) continue
         try {
-          await ops.update(id, info, archived)
+          await ops.update(id, info, archived, archiveNote)
           const current = this.states.get(id)!
-          this.states.set(id, { ...current, archived, appliedName: owner, appliedTopic: topic, appliedSwarm: swarm })
+          const { archiveNote: _a, manuallyArchived: _m, ...rest } = current
+          this.states.set(id, {
+            ...rest,
+            archived,
+            ...(archived && archiveNote ? { archiveNote } : {}),
+            ...(archived && current.manuallyArchived ? { manuallyArchived: true } : {}),
+            appliedName: owner,
+            appliedTopic: topic,
+            appliedSwarm: swarm,
+          })
           this.save(this.stateFile, this.states)
           this.pendingArchives.delete(id)
-        } catch {
+        } catch (err: unknown) {
+          if (!archived && isMissingChannelError(err)) {
+            try {
+              const newId = await ops.ensure(info)
+              if (newId === id || !this.bindings.has(newId)) {
+                const bindings = new Map(this.bindings)
+                bindings.delete(id)
+                bindings.set(newId, owner)
+                this.save(this.ownersFile, bindings)
+                this.bindings.delete(id)
+                this.bindings.set(newId, owner)
+                const current = this.states.get(id) ?? state
+                const { archiveNote: _a, manuallyArchived: _m, ...rest } = current
+                this.states.delete(id)
+                this.states.set(newId, {
+                  ...rest,
+                  name: owner,
+                  lastSeen: now,
+                  archived: false,
+                  appliedName: owner,
+                  appliedTopic: agentChannelTopic(info),
+                  appliedSwarm: swarm,
+                })
+                this.save(this.stateFile, this.states)
+                this.pendingArchives.delete(id)
+                continue
+              }
+            } catch {
+              // Fall through to standard error log so next tick retries.
+            }
+          }
           process.stderr.write(`agent channels: could not update channel ${id}\n`)
         }
       }
       for (const [name, candidate] of this.candidates) {
         if (!isOnline(name) || this.channelFor(name)) { this.candidates.delete(name); continue }
         const candSwarm = candidate.info.swarm ?? 'default'
-        if (now - candidate.since < AGENT_CHANNEL_DELAY_MS || this.countForSwarm(candSwarm) >= MAX_AGENT_CHANNELS) continue
+        if (now - candidate.since < this.delayMs || this.countForSwarm(candSwarm) >= MAX_AGENT_CHANNELS) continue
         const info = candidate.info
         try {
           const id = await ops.ensure(info)
@@ -212,6 +340,8 @@ export class AgentChannels {
       }
     } finally {
       this.busy = false
+      this.activeWork = null
+      release()
     }
   }
 }
