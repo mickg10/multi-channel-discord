@@ -337,6 +337,7 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   swarmJournal,
   swarmChannels,
   swarmGeneralChannel: swarm => swarmChannels.generalChannelId(swarm),
+  seedBridgeChannel: () => swarmChannels.ensureSeedBridge(getGuildLike),
   onRegisterPruneSubs: (name, swarm) => { swarmChannels.pruneSessionSubscriptions(name, swarm) },
   onSkillsRegistered: (skills: readonly SkillEntry[]) => {
     updateSkillCommands(client, skills).catch((err: unknown) => {

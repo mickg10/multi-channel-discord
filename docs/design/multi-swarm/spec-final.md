@@ -320,3 +320,21 @@ Sources: `rounds/r3-fable.md` and `rounds/r3-carbon.md`, with the full rationale
 
 ### 10.8 Extra tests
 Every test-gap list in r3-fable.md and r3-carbon.md is in scope.
+
+## 11. `seed` swarm (coordination bridge and comms faults)
+`seed` is an optional coordination swarm that owns cross-swarm visibility and comms-fault reporting. When no swarm named `seed` is configured in `swarms-config.json`, none of the behaviours below run and router behaviour is unchanged.
+
+- **Cross-swarm mirror (`seed:bridge`):**
+  - When a `bus_post` or `channel_post` crosses swarms (which happens when either side is in `crossSwarm`, i.e. sender's home swarm differs from recipient's swarm or target channel's swarm), the router mirrors the post display-only to `seed:bridge`.
+  - Header format: `[<from> (<swarmA>) → <to> (<swarmB>)] <text>`.
+  - The mirror wakes no agents (posted with mentions suppressed, no inbox commit or session delivery).
+  - `seed:bridge` is created lazily (single-flight) in the `seed` category on the first cross-swarm post, only when `seed` is configured and ready. Posts made directly in `seed:bridge` are never re-mirrored.
+- **Comms faults to `seed`:**
+  - Reported faults: `unknown_swarm` rejects, `cross_swarm` denials, and undeliverable bounces (such as `recipient_moved` swarm-move bounces and unresolvable `to=` bounces).
+  - Delivered directly to the live elected `seed` master when present, or posted to `seed:human` (mentions suppressed) when no `seed` master is live.
+  - Rate-limited to one notice per `(kind, swarm)` per 10 minutes.
+  - Undeliverable bounces include metadata only and never repost message bodies.
+- **Cross-swarm non-default candidates (overrides §10.5):**
+  - `parseSwarmConfig` allows a `crossSwarm` alias to also appear in a non-default swarm's `candidates` list (enabling swarm masters to address across swarms).
+  - That seat keeps its home candidate swarm (must register in its candidate swarm; registering in another swarm is still rejected with `protected_alias`), remains excluded from #26 direct channels as a candidate, and gains cross-swarm addressing.
+  - Non-candidate `crossSwarm` aliases continue to require `default`.

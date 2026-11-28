@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { isBusAlias } from './bus-alias.js'
 
 export const DEFAULT_SWARM = 'default'
+export const SEED_SWARM = 'seed'
 export const RESERVED_SWARM_IDS: ReadonlySet<string> = new Set(['default', 'agents', 'archive', 'all', 'human'])
 const SWARM_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 const ALL_NUMERIC_RE = /^\d+$/
@@ -152,16 +153,12 @@ export function parseSwarmConfig(raw: unknown): SwarmConfigData {
     }
   }
 
-  // crossSwarm section
+  // crossSwarm section (may include candidates of any swarm so masters can address across swarms; §11)
   const crossSwarm = new Set<string>()
   if (raw.crossSwarm !== undefined) {
     if (!Array.isArray(raw.crossSwarm)) throw new Error('crossSwarm must be an array')
     for (const alias of raw.crossSwarm) {
       if (!isBusAlias(alias)) throw new Error(`invalid crossSwarm alias "${String(alias)}"`)
-      const candSwarm = seenCandidateLower.get(alias.toLowerCase())
-      if (candSwarm !== undefined && candSwarm !== DEFAULT_SWARM) {
-        throw new Error(`crossSwarm alias "${alias}" cannot be a candidate of non-default swarm "${candSwarm}"`)
-      }
       const low = alias.toLowerCase()
       crossSwarm.add(low)
       if (!canonicalProtected.has(low)) canonicalProtected.set(low, alias)

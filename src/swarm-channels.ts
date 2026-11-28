@@ -11,13 +11,14 @@
 
 import { ChannelType } from 'discord.js'
 import { agentChannelSlug, agentChannelTopic, type AgentChannelOps, type AgentChannels } from './agent-channels.js'
-import { DEFAULT_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-config.js'
+import { DEFAULT_SWARM, SEED_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-config.js'
 import type { Subscriptions } from './subscriptions.js'
 import type { ChannelOps } from './ws.js'
 
 export const ACTIVE_AGENT_CATEGORY = 'Agents'
 export const ARCHIVED_AGENT_CATEGORY = 'Agents (archived)'
 export const MAX_CHANNELS_PER_CATEGORY = 48
+export const SEED_BRIDGE_CHANNEL = 'bridge'
 
 export interface GuildChannelLike {
   readonly id: string
@@ -123,6 +124,7 @@ export class SwarmChannels {
   private startupRetryTimer: ReturnType<typeof setTimeout> | null = null
   private startupRetryAttempt = 0
   private overflowTail: Promise<unknown> = Promise.resolve()
+  private seedBridgeInFlight: Promise<string | undefined> | null = null
   private lastChannelFetch = 0
   private stopped = false
 
@@ -594,7 +596,50 @@ export class SwarmChannels {
     return found ?? undefined
   }
 
-  private findSwarmCoreChannel(swarm: string, role: 'general' | 'human'): string | undefined {
+  /** Resolve `<swarm>:bridge` channel id from cache (oldest id wins on duplicates; §11). */
+  bridgeChannelId(swarm = SEED_SWARM): string | undefined {
+    if (!this.initialFetchDone || !this.guild) return undefined
+    return this.findSwarmCoreChannel(swarm, SEED_BRIDGE_CHANNEL)
+  }
+
+  /** Lazily ensure `seed:bridge` exists (only when `seed` swarm is configured and ready; single-flight; §11). */
+  async ensureSeedBridge(getGuild: () => Promise<GuildLike>): Promise<string | undefined> {
+    if (!this.deps.config.isConfigured() || !this.deps.config.hasSwarm(SEED_SWARM) || !this.isSwarmReady(SEED_SWARM)) {
+      return undefined
+    }
+    const existing = this.bridgeChannelId(SEED_SWARM)
+    if (existing) return existing
+    if (this.seedBridgeInFlight) return this.seedBridgeInFlight
+    const task = (async (): Promise<string | undefined> => {
+      try {
+        const guild = await getGuild()
+        this.guild ??= guild
+        return await this.withCategorySlot(guild, SEED_SWARM, undefined, async (parent) => {
+          const again = this.findSwarmCoreChannel(SEED_SWARM, SEED_BRIDGE_CHANNEL)
+          if (again) return again
+          const created = await guild.channels.create({
+            name: SEED_BRIDGE_CHANNEL,
+            type: ChannelType.GuildText,
+            topic: 'Cross-swarm mirror (display-only; wakes no agents)',
+            parent,
+            reason: 'agent-bus seed:bridge lazy provision',
+          })
+          guild.channels.cache.set?.(created.id, created)
+          this.lastSeenSwarm.set(created.id, SEED_SWARM)
+          return created.id
+        })
+      } catch (err: unknown) {
+        process.stderr.write(`discord channel: could not provision seed:bridge: ${err instanceof Error ? err.message : String(err)}\n`)
+        return undefined
+      } finally {
+        this.seedBridgeInFlight = null
+      }
+    })()
+    this.seedBridgeInFlight = task
+    return task
+  }
+
+  private findSwarmCoreChannel(swarm: string, role: string): string | undefined {
     if (!this.guild || !this.deps.config.hasSwarm(swarm)) return undefined
     const all = [...this.guild.channels.cache.values()]
     const catIds = new Set(
