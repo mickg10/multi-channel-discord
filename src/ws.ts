@@ -21,7 +21,7 @@ import { lifecycleLine, type LifecycleFields } from './lifecycle.js'
 
 import type { WsMcpOp, PluginToRouterMessage, WsRegistered, WsRenamed, WsError, WsToolResult, WsPermissionVerdict, WsAskUser, WsRegisterSkills, ChannelMeta } from './types.js'
 import type { SessionManager, ProjectHistory } from './sessions.js'
-import type { LeaseReclaimContext } from './name-leases.js'
+import { WAKE_PANE_ID_RE, type LeaseReclaimContext } from './name-leases.js'
 import type { ChannelOwner, Subscriptions } from './subscriptions.js'
 import type { NodeRegistry, Claims } from './nodes.js'
 import { agentChannelTopic, type AgentChannelOps, type AgentChannelRegistration, type AgentChannels } from './agent-channels.js'
@@ -1553,7 +1553,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       }
       const agent = typeof parsed.agent === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(parsed.agent)
         ? parsed.agent.toLowerCase() : undefined
-      const wakePane = typeof parsed.wakePane === 'string' && /^[^\x00-\x1f\x7f]{1,128}$/.test(parsed.wakePane.trim())
+      const wakePane = typeof parsed.wakePane === 'string' && WAKE_PANE_ID_RE.test(parsed.wakePane.trim())
         ? parsed.wakePane.trim() : undefined
       const conversationId = typeof parsed.conversationId === 'string' ? parsed.conversationId : ''
       const existingByInstance = parsed.instanceId ? deps.sessions.findByInstance(parsed.instanceId, host) : undefined

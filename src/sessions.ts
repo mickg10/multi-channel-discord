@@ -22,8 +22,8 @@ interface SessionSlot {
   /** The client presented `instanceId` itself. One was made up otherwise, and such a
    *  client takes no part in name leases: it is named exactly as before. */
   readonly identified: boolean
-  readonly agent?: string
-  readonly wakePane?: string
+  agent?: string
+  wakePane?: string
   readonly conversationId?: string
   readonly lastPongAt?: () => number | undefined
   readonly connectedAt: number
@@ -82,7 +82,9 @@ export class SessionManager {
         if (slot.identified && slot.instanceId === instanceId && slot.host === host && slot.swarm === swarm) {
           slot.extraSends.push(send)
           if (identity?.ws) slot.sockets.add(identity.ws)
-          this.leases?.touch(existingName, instanceId, host, slot.wakePane ?? identity?.wakePane, slot.agent ?? identity?.agent)
+          if (identity?.wakePane !== undefined) slot.wakePane = identity.wakePane
+          if (identity?.agent !== undefined) slot.agent = identity.agent
+          this.leases?.touch(existingName, instanceId, host, slot.wakePane, slot.agent)
           return existingName
         }
       }
@@ -147,9 +149,13 @@ export class SessionManager {
     strictUnidentified = false,
     reclaim?: LeaseReclaimContext,
   ): boolean {
+    const effectiveReclaim = reclaim?.allowPaneReclaim &&
+      this.paneOccupiedByLiveUnrelated(host, reclaim.wakePane, reclaim.agent, claimant, ignoreLiveName)
+      ? undefined
+      : reclaim
     return (name !== ignoreLiveName && this.sessions.has(name)) ||
       reserved?.(name) === true ||
-      this.leases?.heldByAnother(name, claimant, host, strictUnidentified, reclaim) === true
+      this.leases?.heldByAnother(name, claimant, host, strictUnidentified, effectiveReclaim) === true
   }
 
   /** Remove a session from the routing table. Also cleans up any extraSends references to this session's send callback. */
@@ -416,6 +422,38 @@ export class SessionManager {
     )
   }
 
+  private isOpencodeSibling(agent: string | undefined, a: string | undefined, b: string | undefined): boolean {
+    if (agent?.toLowerCase() !== 'opencode' || !a || !b) return false
+    const parentOf = (id: string): string | undefined => {
+      const idx = id.indexOf('-')
+      return idx > 0 ? id.slice(0, idx) : undefined
+    }
+    const pa = parentOf(a)
+    const pb = parentOf(b)
+    return !!pa && pa === pb
+  }
+
+  /** True when another live session on the same `(host, wakePane, agent)` holds an unrelated `instanceId`.
+   *  Excludes `opencode` `${parent}-*` sibling children sharing one server process. */
+  private paneOccupiedByLiveUnrelated(
+    host: string | undefined,
+    wakePane: string | undefined,
+    agent: string | undefined,
+    claimant: string | undefined,
+    ignoreLiveName?: string,
+  ): boolean {
+    if (!host || !wakePane || !agent) return false
+    const normAgent = agent.toLowerCase()
+    for (const [liveName, slot] of this.sessions) {
+      if (liveName === ignoreLiveName) continue
+      if (slot.host !== host || slot.wakePane !== wakePane || slot.agent?.toLowerCase() !== normAgent) continue
+      if (claimant && slot.identified && slot.instanceId === claimant) continue
+      if (this.isOpencodeSibling(normAgent, slot.instanceId, claimant)) continue
+      return true
+    }
+    return false
+  }
+
   private resolveCollision(
     name: string,
     reserved?: (name: string) => boolean,
@@ -425,9 +463,13 @@ export class SessionManager {
     strictUnidentified = false,
     reclaim?: LeaseReclaimContext,
   ): string {
+    const effectiveReclaim = reclaim?.allowPaneReclaim &&
+      this.paneOccupiedByLiveUnrelated(host, reclaim.wakePane, reclaim.agent, claimant, previous)
+      ? undefined
+      : reclaim
     const inUse = (candidate: string) =>
       (candidate !== previous && this.sessions.has(candidate)) || reserved?.(candidate) ||
-      this.leases?.heldByAnother(candidate, claimant, host, strictUnidentified, reclaim) === true
+      this.leases?.heldByAnother(candidate, claimant, host, strictUnidentified, effectiveReclaim) === true
     if (!inUse(name)) return name
     let suffix = 2
     let candidate: string

@@ -160,6 +160,13 @@ function clientInstanceId(agentKind = process.env.DISCORD_AGENT || 'claude'): st
   return process.env.DISCORD_INSTANCE_ID || (agentKind === 'claude' ? parent : `${parent}-${supervisor}`)
 }
 
+export const TMUX_PANE_ID_RE = /^%\d+$/
+
+/** Only verified ancestor-walk tmux pane IDs (`%N`) are sent on register for lease reclaim; never env vars. */
+export function registerWakePane(ownPane?: TmuxPaneInfo): string | undefined {
+  return ownPane && TMUX_PANE_ID_RE.test(ownPane.paneId) ? ownPane.paneId : undefined
+}
+
 export function buildRegisterFrame(opts: {
   name: string
   projectPath: string
@@ -177,6 +184,7 @@ export function buildRegisterFrame(opts: {
   role?: string
   wakePane?: string
 }): string {
+  const validPane = opts.wakePane && TMUX_PANE_ID_RE.test(opts.wakePane) ? opts.wakePane : undefined
   return JSON.stringify({
     type: 'register',
     name: opts.name,
@@ -193,7 +201,7 @@ export function buildRegisterFrame(opts: {
     ...(opts.swarm && { swarm: opts.swarm }),
     ...(opts.generated && { generated: true }),
     ...(opts.role && { role: opts.role }),
-    ...(opts.wakePane && { wakePane: opts.wakePane }),
+    ...(validPane && { wakePane: validPane }),
   })
 }
 
@@ -1172,6 +1180,7 @@ export async function startPlugin(): Promise<void> {
     lastRawSwarm = detected.rawSwarm
     currentSwarm = newSwarm
     lastRequestedSwarmGuess = newSwarm
+    await refreshWakePane()
     const activeExplicit = explicitAliasFor(newSwarm)
     const activeAssigned = assignedAliasFor(newSwarm)
     activeExplicit.restore()
@@ -1216,7 +1225,7 @@ export async function startPlugin(): Promise<void> {
       swarm: lastRawSwarm,
       generated: isGenerated,
       role,
-      wakePane: ownPane?.paneId ?? wakePane,
+      wakePane: registerWakePane(ownPane),
     }))
   }
 
@@ -1260,7 +1269,7 @@ export async function startPlugin(): Promise<void> {
         swarm: lastRawSwarm,
         generated: isGenerated,
         role,
-        wakePane: ownPane?.paneId ?? wakePane,
+        wakePane: registerWakePane(ownPane),
         ...((retired || activeExplicit.name) ? { takeover: false, reclaimOnly: retired } : assigned ? { takeover: false } : configuredName && { takeover: true }),
         onRenamed: name => { currentName = name },
         onMessage,

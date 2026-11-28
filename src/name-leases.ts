@@ -21,6 +21,8 @@ import { isBusAlias } from './bus-alias.js'
 
 /** How long after its holder was last seen a lease keeps a name from another instance. */
 export const NAME_LEASE_MS = 10 * 60_000
+/** Canonical tmux pane ID format required for pane-based lease reclaim (never symbolic names). */
+export const WAKE_PANE_ID_RE = /^%\d+$/
 
 export interface NameLease {
   readonly instanceId: string
@@ -56,7 +58,7 @@ export class NameLeases {
         if (isBusAlias(name) && lease && typeof lease.instanceId === 'string' &&
             typeof lease.lastSeen === 'number') {
           const host = typeof lease.host === 'string' && lease.host.length > 0 ? lease.host : undefined
-          const wakePane = typeof lease.wakePane === 'string' && lease.wakePane.length > 0 ? lease.wakePane : undefined
+          const wakePane = typeof lease.wakePane === 'string' && WAKE_PANE_ID_RE.test(lease.wakePane) ? lease.wakePane : undefined
           const agent = typeof lease.agent === 'string' && lease.agent.length > 0 ? lease.agent.toLowerCase() : undefined
           this.leases.set(name, {
             instanceId: lease.instanceId,
@@ -138,7 +140,7 @@ export class NameLeases {
 
   private samePaneSeat(lease: NameLease, host?: string, wakePane?: string, agent?: string): boolean {
     if (!lease.host || !host || lease.host !== host) return false
-    if (!lease.wakePane || !wakePane || lease.wakePane !== wakePane) return false
+    if (!lease.wakePane || !wakePane || !WAKE_PANE_ID_RE.test(lease.wakePane) || !WAKE_PANE_ID_RE.test(wakePane) || lease.wakePane !== wakePane) return false
     if (!lease.agent || !agent || lease.agent !== agent.toLowerCase()) return false
     return true
   }
@@ -147,11 +149,12 @@ export class NameLeases {
     for (const [held, lease] of this.leases) {
       if (this.sameHolder(lease, instanceId, host) && held !== name) this.leases.delete(held)
     }
+    const normPane = wakePane && WAKE_PANE_ID_RE.test(wakePane) ? wakePane : undefined
     const normAgent = agent ? agent.toLowerCase() : undefined
     this.leases.set(name, {
       instanceId,
       ...(host !== undefined && { host }),
-      ...(wakePane !== undefined && { wakePane }),
+      ...(normPane !== undefined && { wakePane: normPane }),
       ...(normAgent !== undefined && { agent: normAgent }),
       lastSeen: this.now(),
     })
