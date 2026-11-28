@@ -57,7 +57,7 @@ export interface ChannelClientLike {
 }
 
 export type ChannelSwarmResult =
-  | { readonly kind: 'swarm'; readonly swarm: string; readonly archived: boolean }
+  | { readonly kind: 'swarm'; readonly swarm: string; readonly archived: boolean; readonly bridge?: boolean }
   | { readonly kind: 'retired'; readonly swarm: string; readonly archived: boolean }
   | { readonly kind: 'dm' }
   | { readonly kind: 'unknown' }
@@ -515,7 +515,9 @@ export class SwarmChannels {
           return { kind: 'swarm', swarm: DEFAULT_SWARM, archived: false }
         }
         this.lastSeenSwarm.set(ch.id, parsed.id)
-        return { kind: 'swarm', swarm: parsed.id, archived: parsed.archived }
+        const isBridge = parsed.id === SEED_SWARM && !parsed.archived &&
+          ch.type === ChannelType.GuildText && ch.name.toLowerCase() === SEED_BRIDGE_CHANNEL
+        return { kind: 'swarm', swarm: parsed.id, archived: parsed.archived, ...(isBridge && { bridge: true }) }
       }
     }
 
@@ -653,8 +655,8 @@ export class SwarmChannels {
     return matches[0]?.id
   }
 
-  /** Identify whether `channelId` is `<swarm>:general` or `<swarm>:human`. */
-  isSwarmCoreChannel(channelId: string): { swarm: string; role: 'general' | 'human' } | null {
+  /** Identify whether `channelId` is `<swarm>:general`, `<swarm>:human`, or `seed:bridge`. */
+  isSwarmCoreChannel(channelId: string): { swarm: string; role: 'general' | 'human' | 'bridge' } | null {
     if (channelId === this.deps.busChannelId) return { swarm: DEFAULT_SWARM, role: 'general' }
     if (channelId === this.deps.humanChannelId) return { swarm: DEFAULT_SWARM, role: 'human' }
     if (!this.deps.config.isConfigured() || !this.initialFetchDone) return null
@@ -662,6 +664,9 @@ export class SwarmChannels {
     if (cls.kind !== 'swarm' || cls.archived || cls.swarm === DEFAULT_SWARM) return null
     if (this.generalChannelId(cls.swarm) === channelId) return { swarm: cls.swarm, role: 'general' }
     if (this.humanChannelId(cls.swarm) === channelId) return { swarm: cls.swarm, role: 'human' }
+    if (cls.swarm === SEED_SWARM && (cls.bridge || this.bridgeChannelId(SEED_SWARM) === channelId)) {
+      return { swarm: SEED_SWARM, role: 'bridge' }
+    }
     return null
   }
 
@@ -696,10 +701,20 @@ export class SwarmChannels {
       for (const chId of this.deps.subs.channels()) {
         const ch = this.guild.channels.cache.get(chId)
         if (ch?.parentId && this.refusedCategories.has(ch.parentId)) continue
-        if (this.isSwarmCoreChannel(chId)) continue
+        const core = this.isSwarmCoreChannel(chId)
+        if (core && core.role !== 'bridge') continue
         if (this.deps.agentChannels?.owner(chId)) continue
         const cls = this.classifyChannel(chId)
         if (cls.kind === 'unknown') continue // Never drop on unknown (§10.4)
+        if (core?.role === 'bridge' || (cls.kind === 'swarm' && cls.bridge)) {
+          for (const sub of this.deps.subs.subscribers(chId)) {
+            if (this.deps.subs.remove(sub, chId)) droppedSubs++
+          }
+          for (const identity of this.deps.subs.nativeSubscribers(chId)) {
+            if (this.deps.subs.remove('', chId, identity)) droppedSubs++
+          }
+          continue
+        }
         const targetSwarm = cls.kind === 'swarm' ? cls.swarm : null
 
         for (const sub of this.deps.subs.subscribers(chId)) {
@@ -770,7 +785,8 @@ export class SwarmChannels {
     if (cls.kind === 'retired' || cls.kind === 'unknown') return 'drop'
     if (cls.swarm !== DEFAULT_SWARM) {
       // Archived drop applies only to non-default swarm categories (M4: archived #26 default channels stay inbound).
-      if (cls.archived) return 'drop'
+      // seed:bridge (and its threads) is display-only: drop human posts so nothing wakes (§11).
+      if (cls.archived || cls.bridge) return 'drop'
       // Active non-default swarms route to 'bus' even when BUS_CHANNEL is unset (impl-plan-v2 #30-1).
       return 'bus'
     }
@@ -832,6 +848,9 @@ export class SwarmChannels {
       create: async (name: string, topic?: string, swarm = DEFAULT_SWARM) => {
         const clean = name.replace(/^#/, '').trim()
         if (swarm !== DEFAULT_SWARM && (clean.toLowerCase() === 'general' || clean.toLowerCase() === 'human')) {
+          throw new Error('reserved_swarm_channel')
+        }
+        if (swarm === SEED_SWARM && clean.toLowerCase() === SEED_BRIDGE_CHANNEL) {
           throw new Error('reserved_swarm_channel')
         }
         const guild = await getGuild()

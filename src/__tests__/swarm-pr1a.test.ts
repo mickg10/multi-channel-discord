@@ -134,7 +134,7 @@ describe('SwarmConfig', () => {
     expect(cfg.normalizeSwarm('cfd')).toEqual({ ok: false, error: 'unknown_swarm' })
   })
 
-  test('validates reserved IDs, all-numeric IDs, duplicate candidates, retired overlap, and allows non-default crossSwarm candidates (§11)', () => {
+  test('validates reserved IDs, all-numeric IDs, duplicate candidates, retired overlap, and non-default crossSwarm candidates', () => {
     for (const bad of ['default', 'agents', 'archive', 'all', 'human', '0', '42', 'BadCase', 'a_b']) {
       expect(() => parseSwarmConfig({ swarms: { [bad]: {} } })).toThrow()
     }
@@ -150,13 +150,11 @@ describe('SwarmConfig', () => {
       swarms: { cfd: {} },
       retired: ['cfd'],
     })).toThrow(/both swarms and retired/)
-    // crossSwarm alias as non-default candidate IS allowed (§11: masters can address across swarms)
-    const crossCand = parseSwarmConfig({
+    // crossSwarm alias as non-default candidate stays rejected (§10.5); masters use crossAddress (§11)
+    expect(() => parseSwarmConfig({
       swarms: { cfd: { candidates: [{ alias: 'claude@mac:boss', priority: 1 }] } },
       crossSwarm: ['claude@mac:boss'],
-    })
-    expect(crossCand.crossSwarm.has('claude@mac:boss')).toBe(true)
-    expect(crossCand.candidateToSwarm.get('claude@mac:boss')).toBe('cfd')
+    })).toThrow(/non-default swarm/)
     // defaultSessions entry overlapping a configured swarm id (m4)
     expect(() => parseSwarmConfig({
       swarms: { cfd: {} },
