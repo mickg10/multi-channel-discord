@@ -128,6 +128,7 @@ export interface ConnectToRouterOptions {
   readonly swarm?: string
   readonly generated?: boolean
   readonly role?: string
+  readonly wakePane?: string
   readonly onRenamed?: (name: string) => void
   readonly onMessage?: (content: string, meta: ChannelMeta) => void
   readonly pendingRequests?: Map<string, PendingRequest>
@@ -159,6 +160,13 @@ function clientInstanceId(agentKind = process.env.DISCORD_AGENT || 'claude'): st
   return process.env.DISCORD_INSTANCE_ID || (agentKind === 'claude' ? parent : `${parent}-${supervisor}`)
 }
 
+export const TMUX_PANE_ID_RE = /^%\d+$/
+
+/** Only verified ancestor-walk tmux pane IDs (`%N`) are sent on register for lease reclaim; never env vars. */
+export function registerWakePane(ownPane?: TmuxPaneInfo): string | undefined {
+  return ownPane && TMUX_PANE_ID_RE.test(ownPane.paneId) ? ownPane.paneId : undefined
+}
+
 export function buildRegisterFrame(opts: {
   name: string
   projectPath: string
@@ -174,7 +182,9 @@ export function buildRegisterFrame(opts: {
   swarm?: string
   generated?: boolean
   role?: string
+  wakePane?: string
 }): string {
+  const validPane = opts.wakePane && TMUX_PANE_ID_RE.test(opts.wakePane) ? opts.wakePane : undefined
   return JSON.stringify({
     type: 'register',
     name: opts.name,
@@ -191,7 +201,18 @@ export function buildRegisterFrame(opts: {
     ...(opts.swarm && { swarm: opts.swarm }),
     ...(opts.generated && { generated: true }),
     ...(opts.role && { role: opts.role }),
+    ...(validPane && { wakePane: validPane }),
   })
+}
+
+export function formatBusSessionLine(
+  s: { name: string; projectPath: string; swarm?: string; master?: boolean; term?: number },
+  currentName: string,
+): string {
+  const masterTag = s.master
+    ? (typeof s.term === 'number' ? `  (master, term ${s.term})` : '  (master)')
+    : ''
+  return `- ${s.name}${s.name === currentName ? '  (you)' : ''}  [${s.projectPath}]${s.swarm ? `  (swarm: ${s.swarm})` : ''}${masterTag}`
 }
 
 /** Connect to the router via WebSocket and register. */
@@ -236,6 +257,7 @@ export async function connectToRouter(opts: ConnectToRouterOptions): Promise<Con
         swarm: opts.swarm,
         generated: opts.generated,
         role: opts.role,
+        wakePane: opts.wakePane,
       }))
     }
 
@@ -1158,6 +1180,7 @@ export async function startPlugin(): Promise<void> {
     lastRawSwarm = detected.rawSwarm
     currentSwarm = newSwarm
     lastRequestedSwarmGuess = newSwarm
+    await refreshWakePane()
     const activeExplicit = explicitAliasFor(newSwarm)
     const activeAssigned = assignedAliasFor(newSwarm)
     activeExplicit.restore()
@@ -1202,6 +1225,7 @@ export async function startPlugin(): Promise<void> {
       swarm: lastRawSwarm,
       generated: isGenerated,
       role,
+      wakePane: registerWakePane(ownPane),
     }))
   }
 
@@ -1245,6 +1269,7 @@ export async function startPlugin(): Promise<void> {
         swarm: lastRawSwarm,
         generated: isGenerated,
         role,
+        wakePane: registerWakePane(ownPane),
         ...((retired || activeExplicit.name) ? { takeover: false, reclaimOnly: retired } : assigned ? { takeover: false } : configuredName && { takeover: true }),
         onRenamed: name => { currentName = name },
         onMessage,
@@ -1794,8 +1819,8 @@ export async function startPlugin(): Promise<void> {
         }
         case 'bus_sessions': {
           const result = await sendToolRequest({ type: 'listSessions', ...(swarmArg && { swarm: swarmArg }) })
-          const list = JSON.parse(result) as Array<{ name: string; projectPath: string; connectedAt: string; swarm?: string }>
-          const lines = list.map(s => `- ${s.name}${s.name === currentName ? '  (you)' : ''}  [${s.projectPath}]${s.swarm ? `  (swarm: ${s.swarm})` : ''}`)
+          const list = JSON.parse(result) as Array<{ name: string; projectPath: string; connectedAt: string; swarm?: string; master?: boolean; term?: number }>
+          const lines = list.map(s => formatBusSessionLine(s, currentName))
           return { content: [{ type: 'text', text: `Connected sessions:\n${lines.join('\n')}` }] }
         }
         case 'check_inbox': {

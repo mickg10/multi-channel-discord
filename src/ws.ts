@@ -21,6 +21,7 @@ import { lifecycleLine, type LifecycleFields } from './lifecycle.js'
 
 import type { WsMcpOp, PluginToRouterMessage, WsRegistered, WsRenamed, WsError, WsToolResult, WsPermissionVerdict, WsAskUser, WsRegisterSkills, ChannelMeta } from './types.js'
 import type { SessionManager, ProjectHistory } from './sessions.js'
+import { WAKE_PANE_ID_RE, type LeaseReclaimContext } from './name-leases.js'
 import type { ChannelOwner, Subscriptions } from './subscriptions.js'
 import type { NodeRegistry, Claims } from './nodes.js'
 import { agentChannelTopic, type AgentChannelOps, type AgentChannelRegistration, type AgentChannels } from './agent-channels.js'
@@ -1671,12 +1672,17 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       }
       const agent = typeof parsed.agent === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(parsed.agent)
         ? parsed.agent.toLowerCase() : undefined
+      const wakePane = typeof parsed.wakePane === 'string' && WAKE_PANE_ID_RE.test(parsed.wakePane.trim())
+        ? parsed.wakePane.trim() : undefined
       const conversationId = typeof parsed.conversationId === 'string' ? parsed.conversationId : ''
       const existingByInstance = parsed.instanceId ? deps.sessions.findByInstance(parsed.instanceId, host) : undefined
       const sameInstanceSwarmMove = !!existingByInstance && existingByInstance.swarm !== swarm
       const rawIncumbent = deps.sessions.registeredIdentity(normalized)
       const incumbent = sameInstanceSwarmMove && existingByInstance.name === normalized ? undefined : rawIncumbent
       const strictLeases = Boolean(deps.swarmConfig?.isConfigured())
+      const leaseReclaim: LeaseReclaimContext | undefined = strictLeases
+        ? { allowPaneReclaim: true, wakePane, agent }
+        : undefined
       const unidentifiedStrict = strictLeases && !parsed.instanceId
       if (incumbent && parsed.reclaimOnly === true) { logLifecycle(deps, ws, 'takeover_refused', 'name_occupied', { name: normalized, instanceId: parsed.instanceId, host, agent }); sendError(ws, 'name_occupied'); return }
       // When configured, unidentified callers cannot claim implicit pull takeover or explicit takeover (NameLeases guard).
@@ -1711,7 +1717,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         const ignoreLive = sameInstanceSwarmMove ? existingByInstance.name : (incumbent && takeover ? normalized : undefined)
         const canBypassLease = (!unidentifiedStrict && parsed.takeover === true) || (!!incumbent && takeover)
         const collides = reserved(normalized) ||
-          (!canBypassLease && deps.sessions.wouldCollide(normalized, reserved, parsed.instanceId, host, ignoreLive, strictLeases))
+          (!canBypassLease && deps.sessions.wouldCollide(normalized, reserved, parsed.instanceId, host, ignoreLive, strictLeases, leaseReclaim))
         if (collides) {
           sendError(ws, 'register rejected: protected_alias')
           return
@@ -1756,8 +1762,8 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         (sameInstanceSwarmMove || (!!holder && prevJournalHolder === holder))
 
       handleRegister(ws, normalized, parsed.projectPath, parsed.instanceId, deps, {
-        agent, conversationId, host, swarm, requestedSwarm: rawSwarm, ws,
-      }, exact, reserved, parsed.role, movingSameName ? prevJournalSwarm : undefined, strictLeases)
+        agent, wakePane, conversationId, host, swarm, requestedSwarm: rawSwarm, ws,
+      }, exact, reserved, parsed.role, movingSameName ? prevJournalSwarm : undefined, strictLeases, leaseReclaim)
 
       if (siblingSockets.length > 0) {
         const movedMsg = JSON.stringify({ type: 'swarm_changed', swarm })
@@ -1902,12 +1908,13 @@ function handleRegister(
   projectPath: string,
   instanceId: string | undefined,
   deps: Readonly<WsDeps>,
-  identity: { agent?: string; conversationId?: string; host?: string; swarm: string; requestedSwarm?: string; ws: WsLike },
+  identity: { agent?: string; wakePane?: string; conversationId?: string; host?: string; swarm: string; requestedSwarm?: string; ws: WsLike },
   exact = false,
   reserved?: (name: string) => boolean,
   role?: string,
   movedFromSwarm?: string,
   strictLeases = false,
+  leaseReclaim?: LeaseReclaimContext,
 ): void {
   const sendCb = (msg: string) => ws.send(msg)
   ws.data.instanceId = instanceId
@@ -1920,6 +1927,7 @@ function handleRegister(
     { ...identity, lastPongAt: () => ws.data.appSeenAt ?? ws.data.lastPongAt },
     exact,
     strictLeases,
+    leaseReclaim,
   )
   ws.data.sessionName = actualName
   if (movedFromSwarm && actualName === name) {
