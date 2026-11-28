@@ -24,6 +24,7 @@ interface SessionSlot {
   readonly identified: boolean
   readonly agent?: string
   readonly conversationId?: string
+  readonly lastPongAt?: () => number | undefined
   readonly connectedAt: number
   messageCount: number
   send: (msg: string) => void
@@ -32,6 +33,7 @@ interface SessionSlot {
 }
 
 export interface SessionIdentity {
+  readonly lastPongAt?: () => number | undefined
   readonly agent?: string
   readonly conversationId?: string
   readonly host?: string
@@ -97,6 +99,7 @@ export class SessionManager {
       identified: !!instanceId,
       agent: identity?.agent,
       conversationId: identity?.conversationId,
+      lastPongAt: identity?.lastPongAt,
       connectedAt: Date.now(),
       messageCount: 0,
       send,
@@ -239,6 +242,12 @@ export class SessionManager {
   registeredIdentity(name: string): Pick<SessionSlot, 'instanceId' | 'agent' | 'conversationId' | 'host' | 'swarm'> | undefined {
     const slot = this.sessions.get(name)
     return slot && { instanceId: slot.instanceId, agent: slot.agent, conversationId: slot.conversationId, host: slot.host, swarm: slot.swarm }
+  }
+
+  answeredRecently(name: string, now: number, windowMs: number): boolean {
+    const slot = this.sessions.get(name)
+    const last = slot?.lastPongAt?.()
+    return last !== undefined && now - last <= windowMs
   }
 
   isSameInstance(name: string, instanceId?: string, host?: string): boolean {

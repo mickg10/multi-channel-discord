@@ -898,3 +898,60 @@ describe('PR1c permission round trip in cfd:human and slash command scoping', ()
     expect(handlePermissionButton(yesBtn, 'mick-123', ['mick-123'])).toBe(false)
   })
 })
+
+describe('main reliability and topic permissions with swarm scoping', () => {
+  test('topic owners can edit locally but cannot cross swarms or edit core channels', async () => {
+    const w = await setupSwarmWorld()
+    const edited: string[] = []
+    w.channelOps.setTopic = async (id, topic) => {
+      edited.push(id)
+      return { id, name: 'topic', topic, previousTopic: null }
+    }
+    const owner = w.connect('claude@mac:topic-owner', 'cfd', 'topic-owner')
+    owner.send({ type: 'channelCreate', requestId: 'create-owned', name: 'owned-topic' })
+    await tick()
+    const created = JSON.parse(owner.result('create-owned')!.data as string)
+    owner.send({ type: 'channelSetTopic', requestId: 'edit-local', channel: 'owned-topic', topic: 'local update' })
+    // Even explicit ownership cannot bypass swarm isolation or core-channel protection.
+    const actor = { name: owner.ws.data.sessionName!, instanceId: 'topic-owner', host: 'mac' }
+    w.deps.subs!.recordChannelOwner(w.defTopic.id, actor)
+    w.deps.subs!.recordChannelOwner(w.cfdGeneral!, actor)
+    owner.send({ type: 'channelSetTopic', requestId: 'edit-foreign', channel: w.defTopic.id, topic: 'foreign update' })
+    owner.send({ type: 'channelSetTopic', requestId: 'edit-core', channel: w.cfdGeneral!, topic: 'core update' })
+    await tick()
+    expect(owner.result('edit-local')).toMatchObject({ success: true })
+    expect(owner.result('edit-foreign')).toMatchObject({ success: false, data: 'cross_swarm' })
+    expect(owner.result('edit-core')).toMatchObject({ success: false, data: 'not_channel_owner' })
+    expect(edited).toEqual([created.id])
+  })
+
+  test('transport pongs cannot preserve an app-heartbeat holder in a configured swarm', async () => {
+    let now = 100_000
+    const w = await setupSwarmWorld({ extraDeps: { now: () => now } })
+    const owner = w.connect('claude@mac:heartbeat', 'cfd', 'heartbeat-old')
+    w.handlers.open(owner.ws)
+    owner.send({ type: 'pong' })
+    const attempt = w.connect('claude@mac:heartbeat', 'cfd', 'heartbeat-new')
+    attempt.send({ type: 'register', name: 'claude@mac:heartbeat', swarm: 'cfd', instanceId: 'heartbeat-new', agent: 'claude', projectPath: '/p', takeover: true })
+    expect(attempt.frames.at(-1)).toMatchObject({ type: 'takeover_refused', reason: 'holder_live' })
+    now += 75_001
+    w.handlers.pong(owner.ws)
+    expect(w.deps.sessions.answeredRecently(owner.ws.data.sessionName!, now, 75_000)).toBe(false)
+    w.handlers.sweep()
+    expect(owner.isClosed()).toBe(true)
+    expect(w.deps.sessions.registeredIdentity('claude@mac:heartbeat')).toBeUndefined()
+  })
+})
+
+
+test('topic ownership follows host-scoped subscription reclaim and rename', () => {
+  const subs = new Subscriptions()
+  subs.reclaim('old', 'instance', 'mac')
+  subs.recordChannelOwner('topic', { name: 'old', instanceId: 'instance', host: 'mac' })
+  subs.reclaim('reclaimed', 'instance', 'mac')
+  expect(subs.channelOwnerAliases()).toEqual(['reclaimed'])
+  subs.rename('reclaimed', 'renamed')
+  expect(subs.channelOwnerAliases()).toEqual(['renamed'])
+  expect(subs.isChannelOwner('topic', { name: 'renamed', instanceId: 'instance', host: 'mac' })).toBe(true)
+  expect(subs.isChannelOwner('topic', { name: 'renamed', instanceId: 'instance', host: 'other' })).toBe(false)
+})

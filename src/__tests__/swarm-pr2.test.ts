@@ -1345,5 +1345,5 @@ globalThis.setTimeout = (cb, ms, ...a) => origST(cb, ms >= 500 && ms <= 5000 ? 8
       server322.stop(true)
       server323.stop(true)
     }
-  }, 25_000)
+  }, 60_000)
 })

@@ -170,9 +170,11 @@ export interface WsChannelPost {
   readonly swarm?: string
 }
 
+export const CHANNEL_TOPIC_MAX = 1024
+
 /** Channel management, answered with a toolResult. */
 export interface WsChannelOp {
-  readonly type: 'channelList' | 'channelCreate' | 'channelSubscribe' | 'channelUnsubscribe' | 'channelArchive'
+  readonly type: 'channelList' | 'channelCreate' | 'channelSubscribe' | 'channelUnsubscribe' | 'channelArchive' | 'channelSetTopic'
   readonly requestId: string
   readonly channel?: string
   readonly name?: string
@@ -234,6 +236,7 @@ export interface WsNodeMcpResult {
 }
 
 export type PluginToRouterMessage =
+  | { type: 'ping' | 'pong' }
   | WsMcpOp
   | WsNodeMcpResult
   | WsClaimOp
@@ -331,6 +334,8 @@ export interface WsKilled {
 }
 
 export type RouterToPluginMessage =
+  | { type: 'takeover_refused'; name: string; reason: 'holder_live' }
+  | { type: 'ping' | 'pong' }
   | WsReplaced
   | WsSwarmChanged
   | WsKilled
@@ -440,6 +445,7 @@ type ForwardedGatewayCall =
   | (Omit<WsClaimOp, 'type'> & { op: WsClaimOp['type'] })
   | (Omit<WsMcpOp, 'type'> & { op: WsMcpOp['type'] })
   | { op: 'channelList' | 'channelSubscribe'; channel?: string; session?: string; swarm?: string }
+  | { op: 'channelSetTopic'; channel: string; topic: string; swarm?: string }
 
 export type GatewayToolCall = ForwardedGatewayCall & {
   type: 'gatewayOp'

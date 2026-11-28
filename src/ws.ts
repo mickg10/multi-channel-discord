@@ -1,3 +1,5 @@
+import { PING_MS, SILENCE_MS } from './keepalive.js'
+import { lifecycleLine, type LifecycleFields } from './lifecycle.js'
 /**
  * WebSocket message handlers for the router's plugin-facing WS server.
  *
@@ -17,7 +19,7 @@
 
 import type { WsMcpOp, PluginToRouterMessage, WsRegistered, WsRenamed, WsError, WsToolResult, WsPermissionVerdict, WsAskUser, WsRegisterSkills, ChannelMeta } from './types.js'
 import type { SessionManager, ProjectHistory } from './sessions.js'
-import type { Subscriptions } from './subscriptions.js'
+import type { ChannelOwner, Subscriptions } from './subscriptions.js'
 import type { NodeRegistry, Claims } from './nodes.js'
 import type { AgentChannelRegistration, AgentChannels } from './agent-channels.js'
 import { BUS_ALIAS_MAX, isBusAlias } from './bus-alias.js'
@@ -25,6 +27,7 @@ import { DEFAULT_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-c
 import { holderKey, type SwarmJournal } from './swarm-journal.js'
 import type { SwarmChannels } from './swarm-channels.js'
 import { identityKey, type Inboxes, type InboxEntry, type PublishMirror } from './inboxes.js'
+import { CHANNEL_TOPIC_MAX } from './types.js'
 import type { GatewayToRouterMessage, GatewayToolCall, Kind, PublishResult, Target, WakeResult, WsChannelPost } from './types.js'
 import type { McpRouterDeps, McpServerDecl } from './mcp.js'
 import { newCallId } from './mcp.js'
@@ -38,6 +41,7 @@ export interface ChannelOps {
   create(name: string, topic?: string, swarm?: string): Promise<{ id: string; name: string }>
   /** Move to the archive category (for `swarm`) and set its topic (optional: not all routers support it). */
   archive?(id: string, topic: string, swarm?: string): Promise<void>
+  setTopic?(id: string, topic: string, reason: string): Promise<{ id: string; name: string; topic: string | null; previousTopic: string | null }>
 }
 import { chunk } from './discord.js'
 import { noteSent, getStateDir } from './access.js'
@@ -55,6 +59,12 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { join, basename } from 'node:path'
 
 export interface WsData {
+  closeHandled?: boolean
+  lastPongAt?: number
+  /** Application activity after the client opts into app heartbeats. */
+  appSeenAt?: number
+  closeReason?: string
+  remoteAddress?: string
   sessionName: string | null
   /** The send callback registered with SessionManager, kept for cleanup on close. */
   sendCallback: ((msg: string) => void) | null
@@ -72,6 +82,8 @@ export interface WsData {
 }
 
 export interface WsDeps {
+  readonly now?: () => number
+  readonly lifecycleLog?: (line: string) => void
   readonly sessions: SessionManager
   readonly history: ProjectHistory
   readonly client: Client
@@ -108,6 +120,9 @@ export interface WsDeps {
   readonly gatewayAliasHosts?: () => Readonly<Record<string, string>>
   /** Sessions allowed to manage other sessions' subscriptions (DISCORD_ADMIN_SESSIONS). */
   readonly admins?: ReadonlySet<string>
+  /** Topic permissions are keyed by registered identity, never by display alias. */
+  readonly topicAdmins?: ReadonlySet<string>
+  readonly topicChannelOwners?: ReadonlyMap<string, string>
   /** Channel where every to="human" post lands; everyone receives the human's posts there. */
   readonly humanChannelId?: string
   /** Bus rules sent once to every session on (first) register. */
@@ -633,9 +648,22 @@ export interface WsLike {
   data: WsData
   send(msg: string): void
   close?(): void
+  ping?(): void
+}
+
+function logLifecycle(deps: Readonly<WsDeps>, ws: WsLike, event: string, reason: string, fields: Partial<LifecycleFields> = {}): void {
+  const name = fields.name ?? ws.data.sessionName
+  const identity = name ? deps.sessions.registeredIdentity(name) : undefined
+  const line = lifecycleLine(event, { name, instanceId: identity?.instanceId ?? ws.data.instanceId,
+    host: ws.data.legacyHost ?? ws.data.nodeName, agent: identity?.agent,
+    remoteAddress: ws.data.remoteAddress, reason, ...fields })
+  if (deps.lifecycleLog) deps.lifecycleLog(line)
+  else process.stderr.write(line)
 }
 
 export interface WsHandlers {
+  pong(ws: WsLike): void
+  sweep(now?: number): void
   open(ws: WsLike): void
   message(ws: WsLike, msg: string | Buffer): void
   close(ws: WsLike): void
@@ -658,8 +686,37 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
     const target = deps.inboxes?.target(name)
     return target ? [[name, identityKey(target)]] : []
   }))
+  const clock = deps.now ?? Date.now
+  const connections = new Map<WsData, { ws: WsLike; ping: number; app: boolean }>()
   return {
-    open(_ws: WsLike): void {},
+    pong(ws: WsLike): void {
+      ws.data.lastPongAt = clock()
+    },
+    sweep(now = clock()): void {
+      for (const [data, c] of connections) {
+        if (c.app && now - (data.appSeenAt ?? 0) > SILENCE_MS) {
+          data.closeReason = 'keepalive_timeout'
+          this.close(c.ws)
+          c.ws.close?.()
+        } else if (now - c.ping >= PING_MS) {
+          c.ping = now
+          try {
+            c.ws.ping?.()
+            c.ws.send(JSON.stringify({ type: 'ping' }))
+          } catch {
+            data.closeReason = 'send_failed'
+            this.close(c.ws)
+            c.ws.close?.()
+          }
+        }
+      }
+    },
+    open(ws: WsLike): void {
+      ws.data.closeHandled = false
+      ws.data.appSeenAt = undefined
+      connections.set(ws.data, { ws, ping: clock(), app: false })
+      ws.send(JSON.stringify({ type: 'ping' }))
+    },
 
     message(ws: WsLike, raw: string | Buffer): void {
       const text = typeof raw === 'string' ? raw : raw.toString()
@@ -673,6 +730,13 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
       }
 
       if (!parsed || typeof parsed !== 'object') { sendError(ws, 'Invalid frame'); return }
+      const connection = connections.get(ws.data)
+      if (connection) {
+        if (parsed.type === 'ping' || parsed.type === 'pong') connection.app = true
+        if (connection.app) ws.data.appSeenAt = clock()
+      }
+      if (parsed.type === 'ping') { ws.send(JSON.stringify({ type: 'pong' })); return }
+      if (parsed.type === 'pong') { ws.data.lastPongAt = clock(); return }
       try {
         dispatchMessage(ws, parsed, deps)
       } catch (err) {
@@ -686,6 +750,10 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
     },
 
     close(ws: WsLike): void {
+      if (ws.data.closeHandled) return
+      ws.data.closeHandled = true
+      connections.delete(ws.data)
+      if (ws.data.sessionName || ws.data.nodeName) logLifecycle(deps, ws, 'deregister', ws.data.closeReason ?? 'socket_closed', { name: ws.data.sessionName ?? ws.data.nodeName })
       if (ws.data.gateway && ws.data.nodeName && deps.inboxes) {
         const hosts = gateways.get(deps.inboxes)
         if (hosts?.get(ws.data.nodeName)?.data === ws.data) hosts.delete(ws.data.nodeName)
@@ -813,6 +881,7 @@ const GATEWAY_TOOL_HANDLERS = {
   mcpDescribe: 'mcpDescribe',
   mcpCall: 'mcpCall',
   channelList: 'channelList',
+  channelSetTopic: 'channelSetTopic',
   channelSubscribe: 'channelSubscribe',
 } as const satisfies Record<GatewayToolCall['op'], PluginToRouterMessage['type']>
 
@@ -844,8 +913,9 @@ function handleGateway(ws: WsLike, frame: GatewayToRouterMessage, deps: Readonly
     if (previous) {
       try { previous.send(JSON.stringify({ type: 'replaced', name: frame.host })) } catch {}
       try { previous.close?.() } catch {}
-      process.stderr.write(`Replaced gateway connection for ${frame.host}\n`)
+      logLifecycle(deps, ws, 'takeover', 'gateway_replaced', { name: frame.host, host: frame.host, agent: 'gateway' })
     }
+    logLifecycle(deps, ws, 'register', 'gateway_registered', { name: frame.host, host: frame.host, agent: 'gateway' })
     ws.send(JSON.stringify({ type: 'gatewayRegistered', host: frame.host, user: frame.user, proto: 1 }))
     reply(true, '{}')
     return
@@ -886,6 +956,7 @@ function handleGateway(ws: WsLike, frame: GatewayToRouterMessage, deps: Readonly
       deps.sessions.deregisterSession(frame.alias)
       pullSessions.delete(frame.alias)
     }
+    logLifecycle(deps, ws, 'register', 'native_agent_registered', { name: frame.alias, host, agent: frame.kind })
     ws.send(JSON.stringify({ type: 'agentRegistered', as: frame.alias, target }))
     reply(true, JSON.stringify({ as: frame.alias, target }))
     observeDirectChannel(deps, { name: target.alias, kind: target.kind, host: target.host, swarm: DEFAULT_SWARM })
@@ -905,6 +976,7 @@ function handleGateway(ws: WsLike, frame: GatewayToRouterMessage, deps: Readonly
     gateway.agents.delete(frame.alias)
     offlineDirectChannel(deps, frame.alias)
     deps.conversations?.set(frame.alias, '')
+    logLifecycle(deps, ws, 'deregister', 'native_agent_released', { name: frame.alias, host, agent: target.kind })
     ws.send(JSON.stringify({ type: 'agentReleased', alias: frame.alias }))
     reply(true, '{}')
     deps.onSessionChange?.()
@@ -1043,6 +1115,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       const send = (m: string) => ws.send(m)
       ws.data.sendCallback = send
       deps.nodes.register(parsed.node, send, parsed.agents)
+      logLifecycle(deps, ws, 'register', 'node_registered', { name: parsed.node, host: parsed.node, agent: 'node' })
       ws.send(JSON.stringify({ type: 'nodeRegistered', node: parsed.node, agents: parsed.agents.map(a => a.name) }))
       for (const a of parsed.agents) {
         deps.swarmJournal?.set(a.name, DEFAULT_SWARM)
@@ -1170,6 +1243,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       break
     }
     case 'channelList':
+    case 'channelSetTopic':
     case 'channelCreate':
     case 'channelSubscribe':
     case 'channelUnsubscribe':
@@ -1289,7 +1363,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       const incumbent = sameInstanceSwarmMove && existingByInstance.name === normalized ? undefined : rawIncumbent
       const strictLeases = Boolean(deps.swarmConfig?.isConfigured())
       const unidentifiedStrict = strictLeases && !parsed.instanceId
-      if (incumbent && parsed.reclaimOnly === true) { sendError(ws, 'name_occupied'); return }
+      if (incumbent && parsed.reclaimOnly === true) { logLifecycle(deps, ws, 'takeover_refused', 'name_occupied', { name: normalized, instanceId: parsed.instanceId, host, agent }); sendError(ws, 'name_occupied'); return }
       // When configured, unidentified callers cannot claim implicit pull takeover or explicit takeover (NameLeases guard).
       const rawTakeover = !unidentifiedStrict && (parsed.takeover === true || (parsed.takeover === undefined && parsed.mode === 'pull'))
       // A cross-swarm takeover (including implicit pull-mode takeover) is a plain registration and gets -N (§2).
@@ -1299,7 +1373,15 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         const valid = !!agent && takeoverKindMatches(normalized, agent, incumbent.agent)
         // Older clients can prove continuity by the instance already in the slot.
         if (!valid && !(sameInstance && parsed.agent === undefined)) {
+          logLifecycle(deps, ws, 'takeover_refused', 'agent_kind_mismatch', { name: normalized, instanceId: parsed.instanceId, host, agent })
           sendError(ws, 'takeover_refused')
+          return
+        }
+        if (!sameInstance && deps.sessions.answeredRecently(normalized, (deps.now ?? Date.now)(), SILENCE_MS)) {
+          process.stderr.write(JSON.stringify({ event: 'takeover_refused', reason: 'holder_live', name: normalized,
+            instanceId: parsed.instanceId ?? null, host: host ?? null, agent: agent ?? null,
+            remoteAddress: (ws.data as WsData & { remoteAddress?: string }).remoteAddress ?? null }) + '\n')
+          ws.send(JSON.stringify({ type: 'takeover_refused', name: normalized, reason: 'holder_live' }))
           return
         }
       }
@@ -1338,6 +1420,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         const kind = agent ?? incumbent.agent ?? normalized.toLowerCase().split('@', 1)[0]!
         const codex = kind === 'codex' || kind.startsWith('codex-') || kind === 'chatgpt-codex'
         const reclaimable = !differentConversation && (!codex || sameInstance || sameConversation)
+        logLifecycle(deps, ws, 'takeover', 'explicit_takeover', { name: normalized, instanceId: parsed.instanceId, host, agent })
         deps.sessions.notifySession(normalized, JSON.stringify({
           type: 'replaced', name: normalized, ...(!reclaimable && { reclaim: false }),
         }))
@@ -1510,7 +1593,7 @@ function handleRegister(
     projectPath,
     instanceId,
     reserved ?? (n => !!deps.inboxes?.target(n)),
-    identity,
+    { ...identity, lastPongAt: () => ws.data.appSeenAt ?? ws.data.lastPongAt },
     exact,
     strictLeases,
   )
@@ -1525,6 +1608,7 @@ function handleRegister(
   if (!deps.swarmConfig?.isConfigured() || identity.swarm === DEFAULT_SWARM) {
     deps.history.record(actualName, projectPath)
   }
+  logLifecycle(deps, ws, 'register', 'registered')
 
   const warning = role === 'master' && !deps.swarmConfig?.isCandidate(actualName, identity.swarm)
     ? 'not_master_candidate' : undefined
@@ -1545,6 +1629,7 @@ function handleDeregister(ws: WsLike, deps: Readonly<WsDeps>): void {
   purgePermissionPromptsForWs(ws)
   if (ws.data.sessionName) {
     const name = ws.data.sessionName
+    logLifecycle(deps, ws, 'deregister', 'client_requested')
     try {
       deps.sessions.deregisterSession(name)
     } catch {}
@@ -1590,6 +1675,7 @@ function handleRename(ws: WsLike, newName: string, deps: Readonly<WsDeps>, reque
     ws.data.renamed = true
     observeDirectChannel(deps, { name: actualName, kind: deps.sessions.registeredIdentity(actualName)?.agent ?? (oldName.includes('@') ? oldName.split('@')[0] : undefined), host: ws.data.legacyHost, swarm }, actualName !== newName)
   }
+  logLifecycle(deps, ws, 'rename', `renamed_from:${oldName}`)
 
   const response: WsRenamed = { type: 'renamed', oldName, newName: actualName, ...(requestId && { requestId }) }
   ws.send(JSON.stringify(response))
@@ -1684,7 +1770,7 @@ async function sendToDiscordAwait(client: Client, chatId: string, text: string, 
   }
 }
 
-async function sendToDiscord(client: Client, chatId: string, text: string, replyTo?: string, files?: readonly DiscordFile[]): Promise<boolean> {
+async function sendToDiscord(client: Client, chatId: string, text: string, replyTo?: string, files?: readonly DiscordFile[], suppressMentions = false): Promise<boolean> {
   try {
     const ch = await fetchTextChannelOrNull(client, chatId)
     if (!ch || !('send' in ch)) return false
@@ -1692,6 +1778,7 @@ async function sendToDiscord(client: Client, chatId: string, text: string, reply
       content: text,
       ...(files?.length && { files: [...files] }),
       ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }),
+      ...(suppressMentions && { allowedMentions: { parse: [] } }),
     })
     noteSent(sent.id)
     return true
@@ -2775,6 +2862,17 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
   return []
 }
 
+function channelActor(ws: WsLike, sender?: Target): ChannelOwner | undefined {
+  if (sender) return { identity: identityKey(sender) }
+  const { sessionName, instanceId, legacyHost } = ws.data
+  if (!sessionName || !instanceId || !legacyHost) return undefined
+  return { name: sessionName, instanceId, host: legacyHost }
+}
+
+function channelActorKey(actor: ChannelOwner): string {
+  return 'identity' in actor ? 'native:' + actor.identity : 'legacy:' + JSON.stringify([actor.host, actor.instanceId])
+}
+
 async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: string; channel?: string; name?: string; topic?: string; replacement?: string; session?: string; swarm?: string }, deps: Readonly<WsDeps>, sender?: Target): Promise<void> {
   // A legacy alias change cannot confer or carry administrative privileges.
   const caller = ws.data.sessionName
@@ -2826,6 +2924,7 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
       return
     }
     if (msg.type === 'channelCreate') {
+      const creator = channelActor(ws, sender)
       if (!msg.name) { sendToolResult(ws, msg.requestId, false, 'channel_create requires name'); return }
       const cleanName = msg.name.replace(/^#/, '').trim().toLowerCase()
       if (configured && targetSwarm !== DEFAULT_SWARM && (cleanName === 'general' || cleanName === 'human')) {
@@ -2846,8 +2945,52 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
         sendToolResult(ws, msg.requestId, false, 'direct_channel_managed')
         return
       }
+      if (!existing && creator) subs.recordChannelOwner(ch.id, creator)
       subs.add(me, ch.id, identity)
       sendToolResult(ws, msg.requestId, true, JSON.stringify({ ...ch, created: !existing, subscribed: true }))
+      return
+    }
+    if (msg.type === 'channelSetTopic') {
+      if (typeof msg.channel !== 'string' || !msg.channel.trim()) {
+        sendToolResult(ws, msg.requestId, false, 'channel_set_topic requires channel')
+        return
+      }
+      if (typeof msg.topic !== 'string' || msg.topic.length > CHANNEL_TOPIC_MAX) {
+        sendToolResult(ws, msg.requestId, false, 'invalid_channel_topic')
+        return
+      }
+      const channel = await ops.resolve(msg.channel, targetSwarm)
+      if (!channel) { sendToolResult(ws, msg.requestId, false, 'unknown_channel'); return }
+      const check = await assertChannelInSwarm(deps, ws.data.sessionName!, channel.id)
+      if (!check.ok) { sendToolResult(ws, msg.requestId, false, check.error); return }
+      if (msg.swarm && check.swarm !== targetSwarm) { sendToolResult(ws, msg.requestId, false, 'cross_swarm'); return }
+      if (configured && directChannelOwner(deps, channel.id)) { sendToolResult(ws, msg.requestId, false, 'direct_channel_managed'); return }
+      const topicCore = deps.swarmChannels?.isSwarmCoreChannel(channel.id)
+      const caller = ws.data.sessionName
+      const current = caller && (sender
+        ? deps.inboxes && nativeConnection(deps.inboxes, sender) && deps.inboxes.key(caller) === identityKey(sender)
+        : ws.data.sendCallback && deps.sessions.ownsSender(caller, ws.data.sendCallback))
+      if (!caller || !current) {
+        sendToolResult(ws, msg.requestId, false, 'not_channel_owner')
+        return
+      }
+      const actor = channelActor(ws, sender)
+      const key = actor && channelActorKey(actor)
+      const topicAdmin = sender && key && deps.topicAdmins?.has(key)
+      const protectedChannel = channel.id === deps.busChannelId || channel.id === deps.humanChannelId || !!topicCore
+      const owner = !!actor && !!key && (deps.topicChannelOwners?.get(channel.id) === key || subs.isChannelOwner(channel.id, actor))
+      if (!topicAdmin && (protectedChannel || !owner)) {
+        sendToolResult(ws, msg.requestId, false, 'not_channel_owner')
+        return
+      }
+      if (!ops.setTopic) { sendToolResult(ws, msg.requestId, false, 'channel_topic_edit_unavailable'); return }
+      const { previousTopic, ...updated } = await ops.setTopic(channel.id, msg.topic, `agent-bus channel_set_topic requested by ${caller}`)
+      const audit = `**Topic changed by ${caller}**\n${previousTopic || '(empty)'} → ${updated.topic || '(empty)'}`
+      let logged = true
+      for (const content of chunk(audit, deps.chunkLimit, deps.chunkMode)) {
+        if (!await sendToDiscord(deps.client, channel.id, content, undefined, undefined, true)) logged = false
+      }
+      sendToolResult(ws, msg.requestId, true, JSON.stringify({ ...updated, ...(!logged && { audit: 'failed' }) }))
       return
     }
     const ch = msg.channel ? await ops.resolve(msg.channel, targetSwarm) : null

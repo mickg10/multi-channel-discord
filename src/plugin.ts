@@ -1,3 +1,5 @@
+import { clientKeepalive } from './keepalive.js'
+import { BusOwnership } from './bus-ownership.js'
 /**
  * MCP plugin — runs inside each Claude Code instance.
  * Connects to the router via WebSocket, exposes reply/react/edit/download/fetch tools to Claude.
@@ -13,7 +15,7 @@ import {
 import { z } from 'zod'
 import { readNamingContext, findClaudeSession, readClaudeSession, sessionAlias } from './naming.js'
 import { ensureRouter } from './ensure-router.js'
-import { computeBackoff } from './reconnect.js'
+import { computeBackoff, connectionClosed } from './reconnect.js'
 import { discoverSkills } from './skills.js'
 import { getStateDir, loadEnvFile } from './access.js'
 import { hostname } from 'node:os'
@@ -21,6 +23,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawn as spawnProc } from 'node:child_process'
+import { CHANNEL_TOPIC_MAX } from './types.js'
 import type { RouterToPluginMessage, WsRegisterSkills, ChannelMeta } from './types.js'
 import { BUS_ALIAS_MAX, BusAlias, isBusAlias } from './bus-alias.js'
 import { afterDrain, formatInboxLine, latchDecision } from './wake.js'
@@ -203,6 +206,7 @@ export async function connectToRouter(opts: ConnectToRouterOptions): Promise<Con
 
     let registered = false
     ws.onopen = () => {
+      clientKeepalive(ws)
       // process.ppid IS the Claude Code process (confirmed via process tree).
       // Multiple MCP spawns from the same Claude Code share this PID.
       // Claude Code spawns several MCP instances per session (same ppid) and they must merge.
@@ -281,6 +285,11 @@ export async function connectToRouter(opts: ConnectToRouterOptions): Promise<Con
           else if (msg.success) pending.resolve(msg.data)
           else pending.reject(new Error(msg.data))
         }
+      } else if (msg.type === 'takeover_refused') {
+        onReplaced?.(msg.name, true)
+        clearTimeout(timeout)
+        ws.close()
+        reject(new Error('takeover_refused'))
       } else if (msg.type === 'replaced') {
         onReplaced?.(msg.name, msg.reclaim !== false)
         if (!registered) {
@@ -289,7 +298,8 @@ export async function connectToRouter(opts: ConnectToRouterOptions): Promise<Con
           reject(new Error('name_occupied'))
         }
       } else if (msg.type === 'error') {
-        process.stderr.write(`discord plugin: router error: ${msg.message}\n`)
+        if (msg.message === 'takeover_refused') onReplaced?.(name, true)
+        else process.stderr.write(`discord plugin: router error: ${msg.message}\n`)
         const isRegError = msg.message.startsWith('register rejected') || msg.message === 'takeover_refused' || msg.message === 'name_occupied'
         if (!registered && isRegError) {
           clearTimeout(timeout)
@@ -893,6 +903,7 @@ export async function startPlugin(): Promise<void> {
   let reconnectAttempt = 0
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let shuttingDown = false
+  const ownership = new BusOwnership()
   let retired = false
   let killed = false
   const KILLED_MESSAGE = 'session killed by operator'
@@ -952,6 +963,7 @@ export async function startPlugin(): Promise<void> {
         reject(new Error(KILLED_MESSAGE))
         return
       }
+      ownership.assertAvailable()
       if (!currentWs || currentWs.readyState !== WebSocket.OPEN) {
         reject(new Error(lastRejectReason ?? 'Not connected to router'))
         return
@@ -977,8 +989,10 @@ export async function startPlugin(): Promise<void> {
 
   function handleRegisterFailure(errMessage: string, requestedNameForMsg: string): void {
     if (errMessage === 'takeover_refused') {
-      registrationError = 'The router refused to take over the pinned bus alias. Check DISCORD_AGENT and DISCORD_SESSION_NAME.'
-      process.stderr.write(`discord plugin: ${registrationError}\n`)
+      ownership.retire(requestedNameForMsg)
+      retired = true
+      routerSupportsReclaim = true
+      if (!shuttingDown && !killed) scheduleReconnect()
       return
     }
     if (errMessage === 'register rejected: invalid_bus_alias') {
@@ -1045,6 +1059,8 @@ export async function startPlugin(): Promise<void> {
     lastRejectReason = undefined
     rejectRetry = false
     retired = false
+    ownership.clear()
+    registrationError = undefined
     reclaimAllowed = true
     if (info.warning) {
       process.stderr.write(`discord plugin: registration notice: ${info.warning}\n`)
@@ -1235,7 +1251,12 @@ export async function startPlugin(): Promise<void> {
         },
         onReplaced: (n: string, reclaim: boolean) => {
           reclaimAllowed = reclaim
-          process.stderr.write(`discord plugin: name "${n}" taken over${reclaim ? '; waiting for it to become free' : '; conversation superseded'}\n`)
+          ownership.retire(n, new Date(), reclaim)
+          for (const pending of pendingRequests.values()) {
+            clearTimeout(pending.timer)
+            pending.reject(new Error(ownership.error()!))
+          }
+          pendingRequests.clear()
           retired = true
           ackWake()
           try { currentWs?.close() } catch {}
@@ -1268,17 +1289,14 @@ export async function startPlugin(): Promise<void> {
         process.stderr.write(`discord plugin: skill discovery failed: ${err instanceof Error ? err.message : String(err)}\n`)
       })
 
-      reg.ws.onclose = () => {
-        if (currentWs !== reg.ws) return
-        clearReRegisterTimer()
-        currentWs = null
-        if (!shuttingDown && !killed) scheduleReconnect()
-      }
-
+      const disconnected = connectionClosed(() => currentWs === reg.ws,
+        () => { clearReRegisterTimer(); currentWs = null },
+        () => { if (!shuttingDown && !killed) scheduleReconnect() })
+      reg.ws.onclose = disconnected
       reg.ws.onerror = () => {
         if (currentWs !== reg.ws) return
-        clearReRegisterTimer()
-        currentWs = null
+        disconnected()
+        try { reg.ws.close() } catch {}
       }
     } catch (err: unknown) {
       if (killed) return
@@ -1321,6 +1339,7 @@ export async function startPlugin(): Promise<void> {
   }
 
   function sendWs(msg: string): void {
+    ownership.assertAvailable()
     if (currentWs && currentWs.readyState === WebSocket.OPEN) {
       currentWs.send(msg)
     }
@@ -1443,6 +1462,19 @@ export async function startPlugin(): Promise<void> {
             grant: { type: 'string', description: 'Grant ID, only for side-effecting servers' },
           },
           required: ['server', 'method'],
+        },
+      },
+      {
+        name: 'channel_set_topic',
+        description: 'Set a channel’s Discord topic. Only the channel owner or a bus admin can edit it. Use an empty topic to clear it.',
+        inputSchema: {
+          type: 'object' as const,
+          properties: {
+            channel: { type: 'string', description: 'Channel ID or name' },
+            topic: { type: 'string', maxLength: CHANNEL_TOPIC_MAX },
+            swarm: { type: 'string', description: 'Target swarm (cross-swarm sessions only)' },
+          },
+          required: ['channel', 'topic'],
         },
       },
       {
@@ -1601,15 +1633,10 @@ export async function startPlugin(): Promise<void> {
     if (registrationError) {
       return { content: [{ type: 'text', text: registrationError }], isError: true }
     }
+    const ownershipError = ownership.error()
+    if (ownershipError) return { content: [{ type: 'text', text: ownershipError }], isError: true }
     if (lastRejectReason && (!currentWs || currentWs.readyState !== WebSocket.OPEN)) {
       return { content: [{ type: 'text', text: lastRejectReason }], isError: true }
-    }
-    if (retired) {
-      return { content: [{ type: 'text', text: !reclaimAllowed
-        ? `A newer conversation superseded the bus name "${currentName}".`
-        : routerSupportsReclaim
-        ? `Waiting to reclaim the bus name "${currentName}". Discord tools are unavailable until the active holder disconnects.`
-        : `A newer session took over the bus name "${currentName}". This router does not support automatic reclaim.` }], isError: true }
     }
     try {
       const swarmArg = typeof args.swarm === 'string' && args.swarm.trim() ? args.swarm.trim() : undefined
@@ -1689,6 +1716,10 @@ export async function startPlugin(): Promise<void> {
             ...(args.grant ? { grant: args.grant as string } : {}),
           })
           return { content: [{ type: 'text', text: r }] }
+        }
+        case 'channel_set_topic': {
+          const result = await sendToolRequest({ type: 'channelSetTopic', channel: args.channel, topic: args.topic, ...(swarmArg && { swarm: swarmArg }) })
+          return { content: [{ type: 'text', text: result }] }
         }
         case 'channel_archive': {
           const r = await sendToolRequest({ type: 'channelArchive', channel: args.channel as string, ...(args.replacement ? { replacement: args.replacement as string } : {}), ...(swarmArg && { swarm: swarmArg }) })

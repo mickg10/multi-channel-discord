@@ -23,7 +23,7 @@ import { PidManager } from './pid.js'
 import { registerSlashCommands, handleSlashCommand, handleAutocomplete, updateSkillCommands, isSkillCommand } from './slash-commands.js'
 import type { SlashCommandDeps, SkillEntry } from './slash-commands.js'
 import type { ChannelMeta } from './types.js'
-import { ActivityType, type Message, type Guild } from 'discord.js'
+import { ChannelType, ActivityType, type Message, type Guild } from 'discord.js'
 import { Subscriptions } from './subscriptions.js'
 import { Inboxes, NodeRegistry, Claims } from './nodes.js'
 import { McpRegistry, Grants, McpAudit, PendingMcpCalls } from './mcp.js'
@@ -61,6 +61,22 @@ function gatewayAliasHostsProvider(): Readonly<Record<string, string>> {
   } catch { /* Bare gateway aliases fail closed without a configured owner. */ }
   return {}
 }
+function readJsonConfig(value?: string): unknown {
+  try { return value ? JSON.parse(value) : undefined }
+  catch { return undefined }
+}
+
+const configuredTopicAdmins = readJsonConfig(process.env.DISCORD_TOPIC_ADMIN_IDENTITIES)
+const topicAdmins = new Set<string>(Array.isArray(configuredTopicAdmins) ? configuredTopicAdmins.filter((key): key is string => typeof key === 'string' && key.startsWith('native:')) : [])
+if (Array.isArray(configuredTopicAdmins) && configuredTopicAdmins.some(key => typeof key === 'string' && key.startsWith('legacy:'))) {
+  process.stderr.write('discord: ignoring legacy identities in DISCORD_TOPIC_ADMIN_IDENTITIES; topic admins require a native identity\n')
+}
+const configuredTopicOwners = readJsonConfig(process.env.DISCORD_TOPIC_CHANNEL_OWNERS)
+const topicChannelOwners = new Map<string, string>(
+  configuredTopicOwners && typeof configuredTopicOwners === 'object' && !Array.isArray(configuredTopicOwners)
+    ? Object.entries(configuredTopicOwners).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    : [],
+)
 const ADMINS = new Set((process.env.DISCORD_ADMIN_SESSIONS ?? '').split(',').map(s => s.trim()).filter(Boolean))
 if (WS_HOST !== '127.0.0.1' && WS_HOST !== 'localhost' && !ROUTER_SECRET) {
   process.stderr.write('discord channel: refusing to bind non-localhost without DISCORD_ROUTER_SECRET\n')
@@ -247,7 +263,18 @@ const getStartupGuildLike = async (): Promise<GuildLike | null> => {
   const first = client.guilds.cache.first()
   return first ? (first as unknown as GuildLike) : null
 }
-const channelOps: ChannelOps = swarmChannels.createChannelOps(getGuildLike)
+const channelOps: ChannelOps = {
+  ...swarmChannels.createChannelOps(getGuildLike),
+  async setTopic(id, topic, reason) {
+    const guild = await busGuild()
+    const ch = guild.channels.cache.get(id) ?? await guild.channels.fetch(id)
+    if (!ch || ch.type !== ChannelType.GuildText) throw new Error('channel not found or not a guild text channel')
+    const previousTopic = ch.topic
+    const updated = await ch.setTopic(topic || null, reason)
+    guild.channels.cache.set(id, updated)
+    return { id: updated.id, name: updated.name, topic: updated.topic, previousTopic }
+  },
+}
 const agentChannelOps = swarmChannels.createAgentChannelOps(getGuildLike)
 
 const wsHandlers = createWsHandlers(wsDepsRef = {
@@ -270,6 +297,8 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   claims,
   mcp: mcp ?? undefined,
   admins: ADMINS,
+  topicAdmins,
+  topicChannelOwners,
   nodeSecrets: nodeSecretsProvider,
   gatewayAliasHosts: gatewayAliasHostsProvider,
   humanChannelId: HUMAN_CHANNEL,
@@ -303,15 +332,22 @@ interface BunServerWebSocket {
   data: WsData
   send(msg: string | ArrayBufferLike | Uint8Array): number
   close(): void
+  remoteAddress?: string
+  ping(): void
 }
 
 function toBunWsLike(ws: BunServerWebSocket): WsLike {
+  ws.data.remoteAddress = ws.remoteAddress
   return {
     data: ws.data,
     send(msg: string) { if (ws.send(msg) === 0) throw new Error('WebSocket send failed') },
     close() { ws.close() },
+    ping() { ws.ping() },
   }
 }
+
+const keepaliveTimer = setInterval(() => wsHandlers.sweep(), 5000)
+keepaliveTimer.unref()
 
 const wsServer = Bun.serve<WsData>({
   port: WS_PORT,
@@ -326,6 +362,8 @@ const wsServer = Bun.serve<WsData>({
     return undefined as unknown as Response
   },
   websocket: {
+    sendPings: true,
+    idleTimeout: 75,
     // Inline attachments (base64) can be several MB.
     maxPayloadLength: 64 * 1024 * 1024,
     open(ws) {
@@ -333,6 +371,9 @@ const wsServer = Bun.serve<WsData>({
     },
     message(ws, msg) {
       wsHandlers.message(toBunWsLike(ws), msg as string | Buffer)
+    },
+    pong(ws) {
+      wsHandlers.pong(toBunWsLike(ws))
     },
     close(ws) {
       wsHandlers.close(toBunWsLike(ws))
@@ -637,6 +678,7 @@ async function shutdown(): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
   process.stderr.write('discord channel: shutting down\n')
+  clearInterval(keepaliveTimer)
   clearInterval(bufferInterval)
   clearInterval(agentChannelInterval)
   clearInterval(leaseInterval)
