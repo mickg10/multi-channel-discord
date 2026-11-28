@@ -24,6 +24,13 @@ export interface MasterPost {
   rotated?: readonly string[]
 }
 
+interface PauseClock {
+  elapsed: number
+  since?: number
+}
+
+type StoredMaster = MasterRecord & { clock?: PauseClock }
+
 function read(file: string): string {
   try { return readFileSync(file, 'utf8') } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
@@ -45,7 +52,7 @@ export class MasterPosts {
   private appendFailed = false
   private readonly posts = new Map<string, MasterPost>()
   private readonly work = new Map<string, MasterPost>()
-  private masters: Record<string, MasterRecord>
+  private masters: Record<string, StoredMaster>
   private readonly file: string
   private readonly mastersFile: string
 
@@ -83,9 +90,36 @@ export class MasterPosts {
     if (done) this.work.delete(key)
     else this.work.set(key, post)
   }
-  load(swarm: string): MasterRecord | undefined { return Object.hasOwn(this.masters, swarm) ? this.masters[swarm] : undefined }
+  private storedMaster(swarm: string): StoredMaster | undefined {
+    return Object.hasOwn(this.masters, swarm) ? this.masters[swarm] : undefined
+  }
+
+  load(swarm: string): MasterRecord | undefined {
+    const record = this.storedMaster(swarm)
+    return record && { master: record.master, term: record.term }
+  }
+
+  syncPause(swarm: string, paused: boolean, now: number): void {
+    const record = this.storedMaster(swarm)
+    const clock = record?.clock ?? { elapsed: 0 }
+    if (paused && clock.since === undefined) {
+      this.writeMaster(swarm, { ...(record ?? { master: null, term: 0 }), clock: { ...clock, since: now } })
+    } else if (!paused && clock.since !== undefined) {
+      this.writeMaster(swarm, { ...record!, clock: { elapsed: clock.elapsed + Math.max(0, now - clock.since) } })
+    }
+  }
+
+  activeTime(swarm: string, now: number): number {
+    const clock = this.storedMaster(swarm)?.clock
+    if (!clock) return now
+    return now - clock.elapsed - (clock.since === undefined ? 0 : Math.max(0, now - clock.since))
+  }
 
   save(swarm: string, record: MasterRecord): void {
+    this.writeMaster(swarm, { ...this.storedMaster(swarm), ...record })
+  }
+
+  private writeMaster(swarm: string, record: StoredMaster): void {
     const next = { ...this.masters, [swarm]: record }
     syncWrite(this.mastersFile + '.tmp', JSON.stringify(next) + '\n', 'w')
     renameSync(this.mastersFile + '.tmp', this.mastersFile)

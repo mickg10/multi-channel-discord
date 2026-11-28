@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Inboxes, PUBLISH_TTL_MS } from '../inboxes.js'
@@ -10,7 +10,7 @@ import { SwarmConfig } from '../swarm-config.js'
 import { MASTER_OVERDUE_MS, MASTER_SILENCE_MS } from '../swarm-coordinator.js'
 import { SwarmJournal } from '../swarm-journal.js'
 import type { ChannelMeta } from '../types.js'
-import { createSwarmCoordinator, createWsHandlers, releaseQueuedMasterPost, routeHumanBusMessage, type WsDeps, type WsLike } from '../ws.js'
+import { applySwarmConfigReload, createSwarmCoordinator, createWsHandlers, releaseQueuedMasterPost, routeHumanBusMessage, type WsDeps, type WsLike } from '../ws.js'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -37,9 +37,12 @@ function pilot(options: { stateDir?: string; configured?: boolean; start?: numbe
       content: entry.content, author: { id: 'bot' }, reference: { messageId: entry.reply?.messageReference },
     })) },
   }
-  const config = options.configured === false ? new SwarmConfig() : SwarmConfig.fromObject({
+  const configPath = join(dir, 'swarms-config.json')
+  const configData = {
     swarms: { test1: { candidates: [{ alias: primary, priority: 1 }, { alias: standby, priority: 2 }] }, other: {} },
-  })
+  }
+  if (options.configured !== false && !existsSync(configPath)) writeFileSync(configPath, JSON.stringify(configData))
+  const config = new SwarmConfig(configPath)
   const coordinator = createSwarmCoordinator(dir, () => deps, () => clock)
   const deps: WsDeps = {
     now: () => clock,
@@ -78,7 +81,14 @@ function pilot(options: { stateDir?: string; configured?: boolean; start?: numbe
     return routeHumanBusMessage(text, { message_id: id, chat_id: swarm + '-general', from_human: 'true' },
       deps.sessions, undefined, deps, swarm)
   }
-  return { sent, post, connect, handlers, coordinator, deps, dir, time: (value: number) => { clock = value } }
+  function pause(paused: boolean) {
+    writeFileSync(configPath, JSON.stringify(paused ? { ...configData, paused: ['test1'] } : configData))
+    const diff = config.reload()
+    if (!diff) throw new Error('expected config to change')
+    applySwarmConfigReload(deps, diff)
+    coordinator.sweep()
+  }
+  return { sent, post, connect, handlers, coordinator, deps, dir, pause, time: (value: number) => { clock = value } }
 }
 
 test('test1 pilot queues independently, offers to its master, fences the old socket, then assigns exactly once', async () => {
@@ -88,6 +98,9 @@ test('test1 pilot queues independently, offers to its master, fences the old soc
   const a = p.connect(primary, 'test1', 'master')
   const b = p.connect(standby, 'test1', 'master')
   expect(p.post('post-1')).toEqual([primary])
+  const reply = { chat_id: 'test1-general', in_reply_to: 'post-1' }
+  expect(releaseQueuedMasterPost('!fallback', reply, p.deps, 'test1')).toBe(false)
+  expect(releaseQueuedMasterPost(`@${worker}`, reply, p.deps, 'test1')).toBe(false)
   expect(p.post('post-other', 'other')).toEqual([])
   expect(a.work().at(-1)?.meta).toMatchObject({ swarm: 'test1', term: '1' })
   expect(b.work()).toHaveLength(0)
@@ -115,6 +128,10 @@ test('policy A holds after 30s, accepts an in-channel explicit override, and kee
   const p = pilot()
   const w = p.connect(worker)
   expect(p.post('post-2')).toEqual([])
+  const reply = { chat_id: 'test1-general', in_reply_to: 'post-2' }
+  expect(releaseQueuedMasterPost('!fallback', reply, p.deps, 'test1')).toBe(false)
+  expect(releaseQueuedMasterPost(`@${worker}`, reply, p.deps, 'test1')).toBe(false)
+  expect(p.coordinator.get('test1', 'post-2')?.disposition).toBeUndefined()
   p.time(30_100)
   p.handlers.sweep()
   await tick()
@@ -231,4 +248,63 @@ test('committed answers survive expired nonce replay without re-offer or blind d
   expect(reboot.coordinator.get('test1', 'answer-post')?.disposition).toMatchObject({ kind: 'answered', uncertain: true })
   expect(reboot.sent.some(message => message.content.includes('The answer.'))).toBe(false)
   expect(reboot.sent.filter(message => message.content.includes('answer to answer-post is uncertain'))).toHaveLength(1)
+})
+
+test('a registered candidate cannot rename off its seat, and the election fences alias drift', () => {
+  const p = pilot()
+  const a = p.connect(primary, 'test1', 'master')
+  const b = p.connect(standby, 'test1', 'master')
+  for (const candidate of [a, b]) {
+    candidate.send({ type: 'rename', requestId: 'rename', name: 'pilot-rename' })
+    expect(candidate.result('rename')).toMatchObject({ success: false, data: 'cannot_rename_master_candidate' })
+  }
+  expect(p.coordinator.election.holder('test1')).toEqual({ master: primary, term: 1 })
+
+  a.ws.data.sessionName = 'pilot-unexpected-name'
+  p.handlers.sweep()
+  expect(a.closed()).toBe(true)
+  expect(p.coordinator.election.holder('test1')).toEqual({ master: standby, term: 2 })
+})
+
+test('pausing keeps live seats and excludes paused time from overdue supervision', async () => {
+  const p = pilot()
+  const a = p.connect(primary, 'test1', 'master')
+  p.post('pause-post')
+  const advance = (from: number, to: number, work: boolean) => {
+    for (let at = from; at <= to; at += 20_000) {
+      p.time(at)
+      p.handlers.pong(a.ws)
+      if (work) a.send({ type: 'claim', requestId: 'claim-' + at, task: 'claim-' + at })
+      p.handlers.sweep()
+    }
+  }
+  advance(20_100, 120_100, true)
+  p.pause(true)
+  expect(p.post('queued-during-pause')).toEqual([])
+  advance(140_100, 720_100, false)
+  expect(a.closed()).toBe(false)
+  expect(a.messages.some(message => message.type === 'killed')).toBe(false)
+  expect(p.coordinator.election.holder('test1')).toEqual({ master: primary, term: 1 })
+  expect(a.work().map(message => message.meta?.message_id)).toEqual(['pause-post'])
+
+  p.pause(false)
+  expect(a.work().map(message => message.meta?.message_id)).toEqual(['pause-post', 'queued-during-pause'])
+  advance(740_100, 1_180_100, true)
+  await tick()
+  expect(p.sent.some(message => message.content.includes('is still awaiting a disposition'))).toBe(false)
+  advance(1_200_100, 1_200_100, true)
+  await tick()
+  expect(p.sent.filter(message => message.content.includes('Post pause-post is still awaiting a disposition'))).toHaveLength(1)
+  expect(p.coordinator.election.holder('test1')).toEqual({ master: primary, term: 1 })
+})
+
+test('the active-time clock preserves an in-progress pause across router restart', () => {
+  const p = pilot()
+  const posts = new MasterPosts(p.dir)
+  posts.syncPause('test1', true, 200)
+  const reopened = new MasterPosts(p.dir)
+  expect(reopened.activeTime('test1', 1000)).toBe(200)
+  reopened.syncPause('test1', false, 1000)
+  expect(reopened.activeTime('test1', 1200)).toBe(400)
+  expect(reopened.load('test1')).toEqual({ master: null, term: 0 })
 })

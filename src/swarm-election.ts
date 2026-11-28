@@ -22,7 +22,7 @@ interface ElectionDeps<Connection> {
   readonly save: (swarm: string, record: MasterRecord) => void
   readonly change: (swarm: string, record: MasterRecord) => void
   readonly fence: (connection: Connection) => void
-  readonly current?: (connection: Connection) => boolean
+  readonly current?: (connection: Connection, alias: string) => boolean
 }
 
 interface RegisteredCandidate<Connection> {
@@ -117,7 +117,7 @@ export class SwarmElection<Connection extends object> {
     const priorities = this.priorities(swarm)
     for (const candidate of group.contenders.values()) {
       const expired = now - candidate.lastSeen >= MASTER_LIVENESS_MS
-      const replaced = this.deps.current?.(candidate.connection) === false
+      const replaced = this.deps.current?.(candidate.connection, candidate.alias) === false
       if (!expired && !replaced && priorities.has(candidate.alias)) continue
       const wasHolder = group.holder === candidate
       this.remove(group, candidate)

@@ -416,8 +416,7 @@ async function handleBusInbound(msg: Message): Promise<void> {
   // Only allowlisted humans may address agents on the bus.
   const acc = loadAccess()
   if (!acc.allowFrom.includes(msg.author.id)) {
-    if (routeNote === 'queued_for_master') return
-  process.stderr.write(`discord: bus message from non-allowlisted ${msg.author.username} dropped\n`)
+    process.stderr.write(`discord: bus message from non-allowlisted ${msg.author.username} dropped\n`)
     return
   }
   const atts = [...msg.attachments.values()].map(a => `${safeAttName(a.name ?? a.id, a.id)} (${a.contentType ?? 'unknown'}, ${(a.size / 1024).toFixed(0)}KB)`)
@@ -521,6 +520,7 @@ async function handleBusInbound(msg: Message): Promise<void> {
   }
   process.stderr.write(`discord: bus message from ${msg.author.username} -> ${delivered.join(',') || '(no sessions)'}\n`)
   if (delivered.length === 0) {
+    if (routeNote === 'queued_for_master') return
     const hint = routeError ?? routeNote ?? 'not routed: no agent sessions are connected.'
     await msg.reply(hint).catch(() => {})
   } else {

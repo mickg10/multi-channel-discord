@@ -9,7 +9,7 @@ export const MASTER_OVERDUE_MS = 600_000
 export interface CoordinatorDeps<Connection> {
   candidates(swarm: string): readonly MasterCandidate[]
   fence(connection: Connection): void
-  current(connection: Connection): boolean
+  current(connection: Connection, alias: string): boolean
   swarms(): readonly string[]
   paused(swarm: string): boolean
   enqueue(post: MasterPost, recipients: readonly string[], key: string, route: string, term?: number): void
@@ -24,14 +24,11 @@ export class SwarmCoordinator<Connection extends object> {
   private readonly pending = new Set<string>()
   private readonly retryAfter = new Map<string, number>()
   private readonly activity = new Map<string, { term: number; at: number }>()
-  private readonly pausedAt = new Map<string, number>()
-  private readonly pauseTime = new Map<string, number>()
+  private readonly supervisionStarted = new Map<string, number>()
   private readonly announcements = new Map<string, string>()
-  private readonly startedAt: number
 
   constructor(private readonly posts: MasterPosts, private readonly deps: CoordinatorDeps<Connection>,
     private readonly clock = Date.now) {
-    this.startedAt = clock()
     this.election = new SwarmElection({
       candidates: deps.candidates,
       load: swarm => posts.load(swarm),
@@ -42,7 +39,7 @@ export class SwarmCoordinator<Connection extends object> {
         const count = [...posts.pending()].filter(post => post.swarm === swarm && !post.disposition).length
         this.announcements.set(swarm, `master: ${record.master ?? 'vacant'} (term ${record.term}), ${count} undisposed`)
       },
-    }, this.startedAt)
+    }, clock())
   }
 
   enabled(swarm: string): boolean { return swarm !== DEFAULT_SWARM || this.deps.candidates(swarm).length > 0 }
@@ -73,6 +70,8 @@ export class SwarmCoordinator<Connection extends object> {
   release(post: MasterPost, recipients: string[]): void {
     const current = this.posts.get(post.swarm, post.id)
     if (!current || current.disposition) throw new Error('already_disposed')
+    if (!current.held) throw new Error('unknown_master_post')
+    if (this.deps.paused(post.swarm)) throw new Error('swarm_paused')
     const saved = this.posts.put({
       ...current, disposition: { kind: 'fallback', recipients, at: this.clock() },
     })
@@ -102,7 +101,7 @@ export class SwarmCoordinator<Connection extends object> {
     if (!this.election.registeredConnection(connection) || this.deps.paused(swarm)) return
     const winner = this.election.view(swarm, this.clock())
     if (winner.state === 'master' && winner.connection === connection) {
-      this.activity.set(swarm, { term: winner.term, at: this.activeTime(swarm, this.clock()) })
+      this.activity.set(swarm, { term: winner.term, at: this.posts.activeTime(swarm, this.clock()) })
     }
   }
 
@@ -111,21 +110,13 @@ export class SwarmCoordinator<Connection extends object> {
     const posts = [...this.posts.pending()]
     const swarms = new Set([...this.deps.swarms(), ...posts.map(post => post.swarm)])
     for (const swarm of swarms) {
-      if (this.deps.paused(swarm)) {
-        if (!this.pausedAt.has(swarm)) this.pausedAt.set(swarm, now)
-        continue
-      }
-      const paused = this.pausedAt.get(swarm)
-      if (paused !== undefined) {
-        this.pauseTime.set(swarm, (this.pauseTime.get(swarm) ?? 0) + now - paused)
-        this.pausedAt.delete(swarm)
-      }
-      if (!this.enabled(swarm)) continue
-      try { this.sweepSwarm(swarm, posts.filter(post => post.swarm === swarm), now) } catch (err) { this.deps.report(err) }
+      try {
+        const paused = this.deps.paused(swarm)
+        this.posts.syncPause(swarm, paused, now)
+        if (!paused && this.enabled(swarm)) this.sweepSwarm(swarm, posts.filter(post => post.swarm === swarm), now)
+      } catch (err) { this.deps.report(err) }
     }
   }
-
-  private activeTime(swarm: string, now: number): number { return now - (this.pauseTime.get(swarm) ?? 0) }
 
   private sweepSwarm(swarm: string, posts: MasterPost[], now: number): void {
     let master = this.election.view(swarm, now)
@@ -134,7 +125,8 @@ export class SwarmCoordinator<Connection extends object> {
       await this.deps.announce(swarm, announcement)
       if (this.announcements.get(swarm) === announcement) this.announcements.delete(swarm)
     })
-    const time = this.activeTime(swarm, now)
+    const time = this.posts.activeTime(swarm, now)
+    if (master.state === 'master' && !this.supervisionStarted.has(swarm)) this.supervisionStarted.set(swarm, time)
     let offers = 0
     for (const post of posts) {
       if (post.disposition?.kind === 'answered') { this.publishAnswer(post); continue }
@@ -157,7 +149,7 @@ export class SwarmCoordinator<Connection extends object> {
       }
 
       const seen = this.activity.get(swarm)
-      const lastAction = seen?.term === master.term ? seen.at : Math.max(this.startedAt, post.offered.at)
+      const lastAction = seen?.term === master.term ? seen.at : Math.max(this.supervisionStarted.get(swarm) ?? time, post.offered.at)
       if (time - Math.max(post.offered.at, lastAction) >= MASTER_SILENCE_MS) {
         const source = master.alias
         if (!post.rotated?.includes(source)) {
@@ -170,7 +162,7 @@ export class SwarmCoordinator<Connection extends object> {
           }
         }
         this.notice(post, 'silent', `Master has not disposed of post ${post.id} in ${swarm}. No eligible standby can take over.`)
-      } else if (seen?.term === master.term && now - (post.firstOfferedAt ?? post.at) >= MASTER_OVERDUE_MS) {
+      } else if (seen?.term === master.term && time - (post.firstOfferedAt ?? post.offered.at) >= MASTER_OVERDUE_MS) {
         this.notice(post, 'overdue', `Post ${post.id} is still awaiting a disposition in ${swarm}.`)
       }
     }
@@ -180,8 +172,8 @@ export class SwarmCoordinator<Connection extends object> {
     const key = JSON.stringify(['master-offer', post.swarm, post.id, term])
     if (post.offered?.term === term) { this.deps.forget(key); return }
     this.deps.enqueue(post, [alias], key, 'master', term)
-    const now = this.clock()
-    this.posts.put({ ...post, firstOfferedAt: post.firstOfferedAt ?? now, offered: { term, at: this.activeTime(post.swarm, now) } })
+    const now = this.posts.activeTime(post.swarm, this.clock())
+    this.posts.put({ ...post, firstOfferedAt: post.firstOfferedAt ?? now, offered: { term, at: now } })
     this.deps.forget(key)
   }
 

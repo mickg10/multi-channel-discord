@@ -447,8 +447,8 @@ export function applySwarmConfigReload(deps: Readonly<WsDeps>, diff: SwarmConfig
     const invalidProtected =
       (cfg.isCrossSwarm(slot.name) && slot.swarm !== DEFAULT_SWARM) ||
       (candSwarm !== undefined && candSwarm !== slot.swarm)
-    if (cfg.isPaused(slot.swarm) || cfg.isRetired(slot.swarm)) {
-      killSession(deps, slot.name, cfg.isRetired(slot.swarm) ? 'swarm_retired' : 'swarm_paused')
+    if (cfg.isRetired(slot.swarm)) {
+      killSession(deps, slot.name, 'swarm_retired')
       closed.push(slot.name)
       continue
     }
@@ -709,8 +709,8 @@ export function createSwarmCoordinator(stateDir: string, getDeps: () => Readonly
       return !config?.isConfigured() || (swarm !== DEFAULT_SWARM && !config.hasSwarm(swarm)) || config.isPaused(swarm)
     },
     fence: data => data.fenceMaster?.(),
-    current: data => Boolean(data.sessionName && data.sendCallback &&
-      getDeps().sessions.isPrimarySender(data.sessionName, data.sendCallback)),
+    current: (data, alias) => data.sessionName === alias && Boolean(data.sendCallback &&
+      getDeps().sessions.isPrimarySender(alias, data.sendCallback)),
     enqueue: (post, recipients, key, route, term) => {
       const deps = getDeps()
       const inboxes = deps.inboxes
@@ -1843,6 +1843,10 @@ function handleRename(ws: WsLike, newName: string, deps: Readonly<WsDeps>, reque
     return
   }
   const swarm = deps.sessions.getSwarm(oldName) ?? DEFAULT_SWARM
+  if (deps.coordinator?.election.registeredConnection(ws.data) || deps.swarmConfig?.isCandidate(oldName, swarm)) {
+    sendOperationError(ws, requestId, 'cannot_rename_master_candidate')
+    return
+  }
   const holder = holderKey(ws.data.legacyHost, ws.data.instanceId)
   const conv = deps.conversations?.get(oldName) ?? null
   const actualName = deps.sessions.renameSession(
@@ -3024,7 +3028,7 @@ export function releaseQueuedMasterPost(content: string, meta: ChannelMeta, deps
   audienceNames?: readonly string[]): boolean {
   if (!deps.coordinator || !meta.in_reply_to || !meta.chat_id) return false
   const post = deps.coordinator.get(swarm, meta.in_reply_to)
-  if (!post || post.meta.chat_id !== meta.chat_id) return false
+  if (!post?.held || post.meta.chat_id !== meta.chat_id) return false
   const fallback = /^!fallback\s*$/i.test(content)
   const mention = /^@([\w.@:/-]+)(?:\s|$)/.exec(content)
   if (!fallback && (!mention || /^all(?::(?:synthesis|independent))?$/i.test(mention[1]!))) return false
@@ -3032,7 +3036,6 @@ export function releaseQueuedMasterPost(content: string, meta: ChannelMeta, deps
     deps.onRouteNote?.('This post has already been disposed.')
     return true
   }
-  if (post.offered && !post.held && !fallback) return false
   const members = swarmMembers(deps, swarm)
   const pool = audienceNames ? members.filter(name => audienceNames.includes(name)) : members
   let recipients: string[]
