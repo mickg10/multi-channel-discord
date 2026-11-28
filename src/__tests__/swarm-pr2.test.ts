@@ -3,7 +3,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ChannelType } from 'discord.js'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -26,6 +26,7 @@ import {
   parsePsPpidTable,
   parseTmuxPanes,
   pruneOldSwarmStates,
+  resolveOpencodeWorkspaceDir,
   resolveRawSwarmFromWindows,
   savePersistedSwarmState,
   SWARM_STATE_TTL_MS,
@@ -91,6 +92,13 @@ describe('PR2 plugin pure helpers', () => {
     expect(isDuplicateClaudePluginUnderForeignAgent({ DISCORD_AGENT: 'grok' }, ['/usr/local/bin/grok'])).toBeNull()
     expect(isDuplicateClaudePluginUnderForeignAgent({ DISCORD_AGENT: 'opencode' }, ['opencode --standalone'])).toBeNull()
     expect(isDuplicateClaudePluginUnderForeignAgent({}, ['/usr/local/bin/claude --channels'])).toBeNull()
+  })
+
+  test('resolveOpencodeWorkspaceDir prefers DISCORD_SUPERVISOR_CWD, then direct cwd, then PWD, ignoring plugin dirs', () => {
+    expect(resolveOpencodeWorkspaceDir({ DISCORD_SUPERVISOR_CWD: '/tanksmall/mickg/src/sglang-virtu-glm', DISCORD_SUPERVISOR_PID: '123' }, '/runtime/multi-channel-discord')).toBe('/tanksmall/mickg/src/sglang-virtu-glm')
+    expect(resolveOpencodeWorkspaceDir({}, '/tanksmall/mickg/src')).toBe('/tanksmall/mickg/src')
+    expect(resolveOpencodeWorkspaceDir({ DISCORD_SUPERVISOR_PID: '123', PWD: '/tanksmall/mickg/src/ws2' }, '/home/u/.local/share/agent-bus/multi-channel-discord')).toBe('/tanksmall/mickg/src/ws2')
+    expect(resolveOpencodeWorkspaceDir({ DISCORD_SUPERVISOR_CWD: '/home/u/.local/share/agent-bus/multi-channel-discord', DISCORD_SUPERVISOR_PID: '123' }, '/home/u/.claude/plugins/x')).toBeUndefined()
   })
 })
 
@@ -1346,4 +1354,126 @@ globalThis.setTimeout = (cb, ms, ...a) => origST(cb, ms >= 500 && ms <= 5000 ? 8
       server323.stop(true)
     }
   }, 60_000)
+
+  test('multi-workspace opencode children register under their own workspace dirs with isolated mail and no cross-wake', async () => {
+    const stateDir = tempDir()
+    const wsSrc = join(stateDir, 'workspaces', 'src')
+    const wsSglang = join(stateDir, 'workspaces', 'sglang-virtu-glm')
+    mkdirSync(wsSrc, { recursive: true })
+    mkdirSync(wsSglang, { recursive: true })
+
+    const supervisorPath = join(import.meta.dir, '..', 'supervisor.ts')
+    const repoRoot = join(import.meta.dir, '..', '..')
+
+    const tmuxBin = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'].find(p => existsSync(p))
+    const tmuxTmp = tmuxBin ? mkdtempSync(join(tmpdir(), 'mcd-oc-tmux-')) : ''
+    if (tmuxTmp) dirs.push(tmuxTmp)
+    const tmuxEnv: Record<string, string> = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: stateDir,
+      ...(tmuxTmp && { TMUX_TMPDIR: tmuxTmp }),
+    }
+    const tmux = (...args: string[]) =>
+      execFileSync(tmuxBin!, args, { env: tmuxEnv, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim()
+
+    let pane1 = ''
+    let pane2 = ''
+    if (tmuxBin) {
+      tmux('new-session', '-d', '-s', 'test1', '-n', 'oc1', '-x', '120', '-y', '30', 'sh')
+      pane1 = tmux('display-message', '-p', '-t', 'test1:0.0', '#{pane_id}')
+      pane2 = tmux('new-window', '-P', '-F', '#{pane_id}', '-t', 'test1', '-n', 'oc2', 'sh')
+    }
+
+    const sessions = new SessionManager(NameLeases.inStateDir(stateDir))
+    const swarmConfig = SwarmConfig.fromObject({ swarms: { test1: {} } })
+    const handlers = createWsHandlers({
+      sessions,
+      history: new ProjectHistory(stateDir),
+      client: {} as WsDeps['client'],
+      chatId: () => null,
+      chunkLimit: 2000,
+      chunkMode: 'length',
+      replyToMode: 'first',
+      swarmConfig,
+      swarmJournal: SwarmJournal.inStateDir(stateDir),
+    })
+    const ocServer = Bun.serve<WsData>({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req, { data: { sessionName: null, sendCallback: null } })) return
+        return new Response(null, { status: 400 })
+      },
+      websocket: {
+        message(ws, raw) { handlers.message(ws, raw) },
+        close(ws) { handlers.close(ws) },
+      },
+    })
+
+    const c1 = new Client({ name: 'oc-src', version: '1' })
+    const c2 = new Client({ name: 'oc-sglang', version: '1' })
+    try {
+      const spawnChild = (cwd: string, pane: string, wakeText: string) => new StdioClientTransport({
+        command: process.execPath,
+        args: [supervisorPath],
+        cwd,
+        stderr: 'ignore',
+        env: {
+          ...tmuxEnv,
+          DISCORD_CLIENT_DIR: repoRoot,
+          DISCORD_UPDATE_INTERVAL: '0',
+          DISCORD_AGENT: 'opencode',
+          DISCORD_HOST_LABEL: 'nas642',
+          DISCORD_PARENT_PID: String(process.pid),
+          DISCORD_STATE_DIR: stateDir,
+          DISCORD_ROUTER_URL: `ws://127.0.0.1:${ocServer.port}`,
+          SWARM_ID: 'test1',
+          ...(tmuxBin && {
+            DISCORD_WAKE: 'tmux',
+            DISCORD_WAKE_PANE: pane,
+            DISCORD_WAKE_TEXT: wakeText,
+          }),
+        },
+      })
+
+      await c1.connect(spawnChild(wsSrc, pane1, 'WAKE_ONLY_SRC'))
+      await c2.connect(spawnChild(wsSglang, pane2, 'WAKE_ONLY_SGLANG'))
+      await waitFor(() => sessions.getSessions().length === 2)
+
+      // Two distinct workspace sessions (no merge, no -2 suffix)
+      expect(sessions.getSessions().map(s => s.name).sort()).toEqual([
+        'opencode@nas642:test1/sglang-virtu-glm',
+        'opencode@nas642:test1/src',
+      ])
+
+      // Mail to src goes ONLY to child 1 and wakes ONLY pane 1 (never child 2 / pane 2)
+      sessions.routeToSession('opencode@nas642:test1/src', 'payload-for-src', {
+        source: 'agent-bus', from: 'claude@mac:test1/src', to: 'opencode@nas642:test1/src', chat_id: 'g1',
+      })
+      if (tmuxBin) {
+        await waitFor(() => tmux('capture-pane', '-p', '-t', pane1).includes('WAKE_ONLY_SRC'), 6_000)
+        expect(tmux('capture-pane', '-p', '-t', pane2)).not.toContain('WAKE_ONLY_SGLANG')
+      }
+      const inbox1 = await c1.callTool({ name: 'check_inbox', arguments: {} })
+      const inbox2Before = await c2.callTool({ name: 'check_inbox', arguments: {} })
+      expect(JSON.stringify(inbox1.content)).toContain('payload-for-src')
+      expect(JSON.stringify(inbox2Before.content)).toContain('Inbox empty.')
+
+      // Mail to sglang-virtu-glm goes ONLY to child 2 and wakes ONLY pane 2 (never child 1 / pane 1)
+      sessions.routeToSession('opencode@nas642:test1/sglang-virtu-glm', 'payload-for-sglang', {
+        source: 'agent-bus', from: 'claude@mac:test1/src', to: 'opencode@nas642:test1/sglang-virtu-glm', chat_id: 'g1',
+      })
+      if (tmuxBin) {
+        await waitFor(() => tmux('capture-pane', '-p', '-t', pane2).includes('WAKE_ONLY_SGLANG'), 6_000)
+      }
+      const inbox2 = await c2.callTool({ name: 'check_inbox', arguments: {} })
+      const inbox1After = await c1.callTool({ name: 'check_inbox', arguments: {} })
+      expect(JSON.stringify(inbox2.content)).toContain('payload-for-sglang')
+      expect(JSON.stringify(inbox1After.content)).toContain('Inbox empty.')
+    } finally {
+      await Promise.allSettled([c1.close(), c2.close()])
+      if (tmuxBin) { try { tmux('kill-server') } catch {} }
+      ocServer.stop(true)
+    }
+  }, 30_000)
 })

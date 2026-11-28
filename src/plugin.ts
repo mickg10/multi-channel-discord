@@ -320,6 +320,25 @@ export async function connectToRouter(opts: ConnectToRouterOptions): Promise<Con
   })
 }
 
+/** Resolve an opencode MCP child's own workspace directory so multi-workspace opencode servers
+ *  name each child after its own workspace (e.g. `src` vs `sglang-virtu-glm`) rather than the
+ *  parent server's cwd. Returns undefined if the cwd cannot be distinguished from a plugin dir. */
+export function resolveOpencodeWorkspaceDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  ownCwd = process.cwd(),
+): string | undefined {
+  const isPluginDir = (p: string) => p.includes('.claude/plugins') || p.includes('.local/share/agent-bus/')
+  const supCwd = env.DISCORD_SUPERVISOR_CWD?.trim()
+  if (supCwd && !isPluginDir(supCwd)) return supCwd
+  if (!env.DISCORD_SUPERVISOR_PID) {
+    const trimmed = ownCwd.trim()
+    if (trimmed && !isPluginDir(trimmed)) return trimmed
+  }
+  const pwd = env.PWD?.trim()
+  if (pwd && !isPluginDir(pwd)) return pwd
+  return undefined
+}
+
 /** Find the real project directory by walking up the process tree to Claude Code's cwd. */
 async function getProjectDir(): Promise<string> {
   try {
@@ -692,7 +711,10 @@ export async function startPlugin(): Promise<void> {
   // Claude tells us its project directory and keeps a session file; guessing from the process
   // tree fails under the supervisor (the runner's cwd is the plugin cache).
   const claude = agent === 'claude' ? findClaudeSession(String(process.ppid)) : undefined
-  const cwd = (agent === 'claude' && (process.env.CLAUDE_PROJECT_DIR || claude?.cwd)) || await getProjectDir()
+  const cwd =
+    (agent === 'claude' && (process.env.CLAUDE_PROJECT_DIR || claude?.cwd)) ||
+    (agent === 'opencode' && resolveOpencodeWorkspaceDir(process.env, process.cwd())) ||
+    await getProjectDir()
   process.stderr.write(`discord plugin: project="${cwd}"\n`)
   const wsPort = parseInt(process.env.DISCORD_WS_PORT ?? '8789', 10)
 
