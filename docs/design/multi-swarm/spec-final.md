@@ -320,3 +320,24 @@ Sources: `rounds/r3-fable.md` and `rounds/r3-carbon.md`, with the full rationale
 
 ### 10.8 Extra tests
 Every test-gap list in r3-fable.md and r3-carbon.md is in scope.
+
+## 11. `seed` swarm (coordination bridge and comms faults)
+`seed` is an optional coordination swarm that owns cross-swarm visibility and comms-fault reporting. When no swarm named `seed` is configured in `swarms-config.json`, none of the behaviours below run and router behaviour is unchanged.
+
+- **Cross-swarm addressing (`crossAddress`):**
+  - `crossSwarm` keeps its §10.5 meaning (bus operators in `default`; must not include candidates of non-default swarms).
+  - `swarms-config.json` gains an optional `crossAddress: [alias…]` list. Unlike `crossSwarm`, `crossAddress` may include candidates of non-default swarms (such as swarm masters).
+  - A `crossAddress` seat keeps its home swarm for everything (candidates remain anchored to their candidate swarm and excluded from #26 direct channels). The **only** additional right is that `bus_post` or `channel_post` with an exact `to=<name>` may target a seat in another swarm, or be targeted from one, when either side is listed in `crossAddress` or `crossSwarm`.
+  - `crossAddress` grants **no** foreign channel reads (`fetch_messages`, `download_attachment`), no foreign `channel_*` admin/subscribe/post, no `bus_demote`, no foreign `reply`/`react`/`edit_message`/`ask_user`, and no foreign `to=all` or `to=human`.
+- **Cross-swarm mirror (`seed:bridge`):**
+  - When a `bus_post` or `channel_post` crosses swarms (sender's home swarm differs from target's swarm or target channel's swarm, via `crossAddress` or `crossSwarm`), the router mirrors the post display-only to `seed:bridge`.
+  - Header format: `[<from> (<swarmA>) → <to> (<swarmB>)] <text>`.
+  - `seed:bridge` is a reserved core display-only channel created lazily (single-flight) in the `seed` category on the first cross-swarm post, only when `seed` is configured and ready:
+    - Agents cannot create (`reserved_swarm_channel`), subscribe/unsubscribe, archive, set topic, post, reply, react, edit, or `ask_user` in `seed:bridge` (and sweep drops any stale subscriptions).
+    - Reads (`fetch_messages`, `download_attachment`) on `seed:bridge` (and its threads) are restricted strictly to callers whose home swarm is `seed` (all non-`seed` callers, including `default` `crossSwarm`, receive `cross_swarm`).
+    - `classifyInbound` drops human posts in `seed:bridge` (and its threads), and the mirror posts with mentions suppressed and no inbox commit/delivery — nothing wakes.
+- **Comms faults to `seed`:**
+  - Reported faults: `unknown_swarm` rejects, `cross_swarm` denials, and undeliverable bounces (such as `recipient_moved` swarm-move bounces and unresolvable `to=` bounces; metadata-only on bounces).
+  - Delivered directly to the live elected `seed` master when `seed` is not paused, otherwise posted to `seed:human` only (mentions suppressed; never wakes the master while `seed` is paused).
+  - Rate-limited to one notice per `(kind, key)` per 10 minutes — where `unknown_swarm` keys on `(unknown_swarm, caller host:instanceId)` rather than caller-supplied swarm names — plus a global cap of 20 fault notices per 10 minutes total.
+  - Fault content is truncated to 1,800 characters so notices always fit within Discord's 2,000-character limit.

@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { isBusAlias } from './bus-alias.js'
 
 export const DEFAULT_SWARM = 'default'
+export const SEED_SWARM = 'seed'
 export const RESERVED_SWARM_IDS: ReadonlySet<string> = new Set(['default', 'agents', 'archive', 'all', 'human'])
 const SWARM_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 const ALL_NUMERIC_RE = /^\d+$/
@@ -36,12 +37,13 @@ export interface SwarmConfigData {
   readonly swarms: ReadonlyMap<string, SwarmEntry>
   readonly defaultCandidates: readonly SwarmCandidate[]
   readonly crossSwarm: ReadonlySet<string>
+  readonly crossAddress: ReadonlySet<string>
   readonly defaultSessions: ReadonlySet<string>
   readonly retired: ReadonlySet<string>
   readonly paused: ReadonlySet<string>
   /** Exact alias -> candidate swarm ('default' or swarm id). */
   readonly candidateToSwarm: ReadonlyMap<string, string>
-  /** Lowercased protected alias (candidate or crossSwarm) -> configured canonical casing. */
+  /** Lowercased protected alias (candidate, crossSwarm, or crossAddress) -> configured canonical casing. */
   readonly canonicalProtected: ReadonlyMap<string, string>
 }
 
@@ -55,6 +57,8 @@ export interface SwarmConfigDiff {
   readonly leftCandidates: ReadonlySet<string>
   /** Aliases that were in `prev.crossSwarm` and are not in `next.crossSwarm`. */
   readonly leftCrossSwarm: ReadonlySet<string>
+  /** Aliases that were in `prev.crossAddress` and are not in `next.crossAddress`. */
+  readonly leftCrossAddress: ReadonlySet<string>
 }
 
 function emptyData(configured: boolean): SwarmConfigData {
@@ -63,6 +67,7 @@ function emptyData(configured: boolean): SwarmConfigData {
     swarms: new Map(),
     defaultCandidates: [],
     crossSwarm: new Set(),
+    crossAddress: new Set(),
     defaultSessions: new Set(['agents']),
     retired: new Set(),
     paused: new Set(),
@@ -152,7 +157,7 @@ export function parseSwarmConfig(raw: unknown): SwarmConfigData {
     }
   }
 
-  // crossSwarm section
+  // crossSwarm section (bus operators in default; must not include non-default candidates; §10.5)
   const crossSwarm = new Set<string>()
   if (raw.crossSwarm !== undefined) {
     if (!Array.isArray(raw.crossSwarm)) throw new Error('crossSwarm must be an array')
@@ -164,6 +169,18 @@ export function parseSwarmConfig(raw: unknown): SwarmConfigData {
       }
       const low = alias.toLowerCase()
       crossSwarm.add(low)
+      if (!canonicalProtected.has(low)) canonicalProtected.set(low, alias)
+    }
+  }
+
+  // crossAddress section (seats allowed exact `to=<name>` across swarms only; may include non-default candidates; §11)
+  const crossAddress = new Set<string>()
+  if (raw.crossAddress !== undefined) {
+    if (!Array.isArray(raw.crossAddress)) throw new Error('crossAddress must be an array')
+    for (const alias of raw.crossAddress) {
+      if (!isBusAlias(alias)) throw new Error(`invalid crossAddress alias "${String(alias)}"`)
+      const low = alias.toLowerCase()
+      crossAddress.add(low)
       if (!canonicalProtected.has(low)) canonicalProtected.set(low, alias)
     }
   }
@@ -187,6 +204,7 @@ export function parseSwarmConfig(raw: unknown): SwarmConfigData {
     swarms,
     defaultCandidates,
     crossSwarm,
+    crossAddress,
     defaultSessions,
     retired,
     paused,
@@ -207,13 +225,18 @@ function diffConfigs(prev: SwarmConfigData, next: SwarmConfigData): SwarmConfigD
   for (const alias of prev.crossSwarm) {
     if (!next.crossSwarm.has(alias)) leftCrossSwarm.add(alias)
   }
-  return { prev, next, addedSwarms, removedSwarms, addedRetired, leftCandidates, leftCrossSwarm }
+  const leftCrossAddress = new Set<string>()
+  for (const alias of prev.crossAddress) {
+    if (!next.crossAddress.has(alias)) leftCrossAddress.add(alias)
+  }
+  return { prev, next, addedSwarms, removedSwarms, addedRetired, leftCandidates, leftCrossSwarm, leftCrossAddress }
 }
 
 function sameSnapshot(a: SwarmConfigData, b: SwarmConfigData): boolean {
   if (a.configured !== b.configured) return false
   if (a.swarms.size !== b.swarms.size || a.retired.size !== b.retired.size || a.paused.size !== b.paused.size ||
-      a.crossSwarm.size !== b.crossSwarm.size || a.defaultSessions.size !== b.defaultSessions.size ||
+      a.crossSwarm.size !== b.crossSwarm.size || a.crossAddress.size !== b.crossAddress.size ||
+      a.defaultSessions.size !== b.defaultSessions.size ||
       a.candidateToSwarm.size !== b.candidateToSwarm.size) return false
   for (const id of a.swarms.keys()) {
     const ae = a.swarms.get(id)!
@@ -230,6 +253,7 @@ function sameSnapshot(a: SwarmConfigData, b: SwarmConfigData): boolean {
   for (const x of a.paused) if (!b.paused.has(x)) return false
   for (const x of a.retired) if (!b.retired.has(x)) return false
   for (const x of a.crossSwarm) if (!b.crossSwarm.has(x)) return false
+  for (const x of a.crossAddress) if (!b.crossAddress.has(x)) return false
   for (const x of a.defaultSessions) if (!b.defaultSessions.has(x)) return false
   return true
 }
@@ -369,6 +393,11 @@ export class SwarmConfig {
     return this.data.crossSwarm.has(alias.toLowerCase())
   }
 
+  /** Exact-form crossAddress check, case-insensitive (§11: exact `to=<name>` across swarms only). */
+  isCrossAddress(alias: string): boolean {
+    return this.data.crossAddress.has(alias.toLowerCase())
+  }
+
   /** Exact-form candidate swarm lookup ('default' or swarm id), case-insensitive, or undefined. */
   candidateSwarm(alias: string): string | undefined {
     return this.data.candidateToSwarm.get(alias.toLowerCase())
@@ -385,9 +414,9 @@ export class SwarmConfig {
     return this.data.swarms.get(swarm)?.candidates ?? []
   }
 
-  /** All crossSwarm + candidate aliases (for protectedRenameAlias). */
+  /** All crossSwarm + crossAddress + candidate aliases (for protectedRenameAlias). */
   allProtectedAliases(): string[] {
-    return [...this.data.crossSwarm, ...this.data.candidateToSwarm.keys()]
+    return [...this.data.crossSwarm, ...this.data.crossAddress, ...this.data.candidateToSwarm.keys()]
   }
 
   /** All candidate aliases across default and all swarms (for observeDirectChannel exclusion). */
@@ -395,10 +424,10 @@ export class SwarmConfig {
     return [...this.data.candidateToSwarm.keys()]
   }
 
-  /** True if `alias` is an exact crossSwarm or candidate alias, case-insensitive (§10.5). */
+  /** True if `alias` is an exact crossSwarm, crossAddress, or candidate alias, case-insensitive (§10.5, §11). */
   isExactProtectedAlias(alias: string): boolean {
     const low = alias.toLowerCase()
-    return this.data.crossSwarm.has(low) || this.data.candidateToSwarm.has(low)
+    return this.data.crossSwarm.has(low) || this.data.crossAddress.has(low) || this.data.candidateToSwarm.has(low)
   }
 
   /** Return the configured canonical casing for a protected (candidate or crossSwarm) alias, or undefined. */

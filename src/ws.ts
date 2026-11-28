@@ -25,7 +25,7 @@ import type { ChannelOwner, Subscriptions } from './subscriptions.js'
 import type { NodeRegistry, Claims } from './nodes.js'
 import { agentChannelTopic, type AgentChannelOps, type AgentChannelRegistration, type AgentChannels } from './agent-channels.js'
 import { BUS_ALIAS_MAX, isBusAlias } from './bus-alias.js'
-import { DEFAULT_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-config.js'
+import { DEFAULT_SWARM, SEED_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-config.js'
 import { holderKey, type SwarmJournal } from './swarm-journal.js'
 import type { SwarmChannels } from './swarm-channels.js'
 import { identityKey, type Inboxes, type InboxEntry, type PublishMirror } from './inboxes.js'
@@ -162,6 +162,8 @@ export interface WsDeps {
   readonly swarmChannels?: SwarmChannels
   /** Resolve a swarm's `#general` channel id (for returning undelivered mail on move & deferred rules). */
   readonly swarmGeneralChannel?: (swarm: string) => string | undefined
+  /** Lazily ensure/resolve `seed:bridge` channel id for display-only cross-swarm mirroring (§11). */
+  readonly seedBridgeChannel?: () => Promise<string | undefined>
   /** Register-time subscription prune callback (wired to SwarmChannels.pruneSessionSubscriptions; §10.4). */
   readonly onRegisterPruneSubs?: (name: string, swarm: string) => void
   /** Max time (ms) to hold a configured non-default permission prompt while `<swarm>:human` is provisioning. Default 30_000. */
@@ -265,6 +267,10 @@ export function isCrossSwarm(deps: Readonly<WsDeps>, name: string): boolean {
   return Boolean(deps.swarmConfig?.isConfigured() && deps.swarmConfig.isCrossSwarm(name))
 }
 
+export function canCrossAddress(deps: Readonly<WsDeps>, name: string): boolean {
+  return Boolean(deps.swarmConfig?.isConfigured() && (deps.swarmConfig.isCrossAddress(name) || deps.swarmConfig.isCrossSwarm(name)))
+}
+
 /** Live sessions + offline addressable names whose `knownSwarm` equals `swarm` (§4, §10.6). */
 export function swarmMembers(deps: Readonly<WsDeps>, swarm: string): string[] {
   const names = allNames(deps)
@@ -282,6 +288,89 @@ function swarmHumanId(deps: Readonly<WsDeps>, swarm: string): string | undefined
   return deps.swarmChannels?.humanChannelId(swarm)
 }
 
+export type SeedFaultKind = 'unknown_swarm' | 'cross_swarm' | 'undeliverable'
+export const SEED_FAULT_RATE_LIMIT_MS = 10 * 60_000
+export const SEED_FAULT_GLOBAL_CAP = 20
+export const SEED_FAULT_MAX_CHARS = 1_800
+const SEED_BRIDGE_DISPLAY_ONLY_ERROR = 'seed:bridge is a display-only mirror channel'
+
+interface SeedFaultTracker {
+  readonly perKey: Map<string, number>
+  globalTimes: number[]
+}
+const seedFaultWindows = new WeakMap<SwarmConfig, SeedFaultTracker>()
+
+/** Clear per-config seed fault rate-limit state (for tests). */
+export function resetSeedFaultRateLimit(cfg?: SwarmConfig): void {
+  if (cfg) seedFaultWindows.delete(cfg)
+}
+
+function callerRateKey(deps: Readonly<WsDeps>, actor: string): string {
+  const ident = deps.sessions.registeredIdentity(actor)
+  if (ident) return `${ident.host ?? qualifiedAliasHost(actor) ?? 'unknown'}:${ident.instanceId}`
+  return `${qualifiedAliasHost(actor) ?? 'unknown'}:${actor}`
+}
+
+/**
+ * Report a comms fault to the `seed` swarm master (unless `seed` is paused), or to `seed:human` (§11).
+ * Rate-limited to one notice per `(kind, key)` per 10 minutes AND at most 20 faults per 10 minutes total.
+ * Content is truncated to 1,800 chars. No-op when `seed` is not configured.
+ */
+export function reportSeedFault(
+  deps: Readonly<WsDeps>,
+  kind: SeedFaultKind,
+  swarm: string,
+  detail: string,
+  opts?: number | { readonly now?: number; readonly rateKey?: string },
+): boolean {
+  const cfg = deps.swarmConfig
+  if (!cfg?.isConfigured() || !cfg.hasSwarm(SEED_SWARM)) return false
+  const now = typeof opts === 'number' ? opts : (opts?.now ?? Date.now())
+  const normSwarm = (swarm.trim() || 'unknown').slice(0, 64)
+  const normKey = ((typeof opts === 'object' ? opts?.rateKey : undefined)?.trim() || normSwarm).slice(0, 128)
+
+  const seedPaused = cfg.isPaused(SEED_SWARM)
+  const view = !seedPaused ? deps.coordinator?.election.view(SEED_SWARM, now) : undefined
+  const seedMaster = view?.state === 'master' ? view.alias : undefined
+  const seedHuman = swarmHumanId(deps, SEED_SWARM)
+  if (!seedMaster && !seedHuman) return false
+
+  let tracker = seedFaultWindows.get(cfg)
+  if (!tracker) { tracker = { perKey: new Map(), globalTimes: [] }; seedFaultWindows.set(cfg, tracker) }
+  tracker.globalTimes = tracker.globalTimes.filter(t => now - t < SEED_FAULT_RATE_LIMIT_MS)
+  if (tracker.globalTimes.length >= SEED_FAULT_GLOBAL_CAP) return false
+
+  const key = `${kind}:${normKey}`
+  const prev = tracker.perKey.get(key)
+  if (prev !== undefined && now - prev < SEED_FAULT_RATE_LIMIT_MS) return false
+  if (tracker.perKey.size > 100) {
+    for (const [k, at] of tracker.perKey) {
+      if (now - at >= SEED_FAULT_RATE_LIMIT_MS) tracker.perKey.delete(k)
+    }
+  }
+  tracker.perKey.set(key, now)
+  tracker.globalTimes.push(now)
+
+  const rawContent = `[router → seed] comms fault (${kind}, swarm=${normSwarm}): ${detail}`
+  const content = rawContent.length > SEED_FAULT_MAX_CHARS
+    ? rawContent.slice(0, SEED_FAULT_MAX_CHARS - 1) + '…'
+    : rawContent
+  if (seedMaster) {
+    const meta: ChannelMeta = {
+      ...(seedHuman && { chat_id: seedHuman }),
+      user: 'router',
+      source: 'agent-bus',
+      from: 'router',
+      to: seedMaster,
+      ts: new Date(now).toISOString(),
+    }
+    deliverNamed([seedMaster], content, meta, deps)
+    return true
+  }
+  void sendToDiscord(deps.client, seedHuman!, content, undefined, undefined, true)
+  return true
+}
+
 /** Resolve an optional `swarm` parameter against the caller's permissions (§4, §10.6). */
 export function resolveRequestedSwarm(
   deps: Readonly<WsDeps>,
@@ -296,40 +385,56 @@ export function resolveRequestedSwarm(
   }
   const target = requested.trim()
   if (target !== mySwarm && !isCrossSwarm(deps, actor)) {
+    reportSeedFault(deps, 'cross_swarm', mySwarm, `${actor} denied cross-swarm request for swarm "${target}"`)
     return { ok: false, error: 'cross_swarm' }
   }
   if (target === DEFAULT_SWARM) return { ok: true, swarm: DEFAULT_SWARM }
   if (cfg.isRetired(target)) return { ok: false, error: 'retired_swarm' }
-  if (!cfg.hasSwarm(target)) return { ok: false, error: 'unknown_swarm' }
+  if (!cfg.hasSwarm(target)) {
+    reportSeedFault(deps, 'unknown_swarm', mySwarm, `${actor} requested unknown swarm "${target}"`, { rateKey: callerRateKey(deps, actor) })
+    return { ok: false, error: 'unknown_swarm' }
+  }
   return { ok: true, swarm: target }
 }
 
-/** Verify `actor` may operate on `channelId` (§4, §10.4). Handles cache-miss fetch, DMs, threads, retired, unknown. */
+/** Verify `actor` may operate on `channelId` (§4, §10.4, §11). Handles cache-miss fetch, DMs, threads, retired, unknown, seed:bridge. */
 export async function assertChannelInSwarm(
   deps: Readonly<WsDeps>,
   actor: string,
   channelId: string,
-): Promise<{ ok: true; swarm: string; dm?: boolean } | { ok: false; error: string }> {
+): Promise<{ ok: true; swarm: string; dm?: boolean; bridge?: boolean } | { ok: false; error: string }> {
   if (!deps.swarmConfig?.isConfigured() || !deps.swarmChannels) {
     return { ok: true, swarm: DEFAULT_SWARM }
   }
+  const mySwarm = callerSwarm(deps, actor)
   const cls = await deps.swarmChannels.resolveChannelSwarm(channelId)
   if (cls.kind === 'unknown') {
-    return { ok: false, error: deps.swarmChannels.isInitialFetchDone() ? 'cross_swarm' : 'swarm_not_ready' }
+    if (deps.swarmChannels.isInitialFetchDone()) {
+      reportSeedFault(deps, 'cross_swarm', mySwarm, `${actor} denied access to unknown channel ${channelId}`)
+      return { ok: false, error: 'cross_swarm' }
+    }
+    return { ok: false, error: 'swarm_not_ready' }
   }
   if (cls.kind === 'retired') {
     return { ok: false, error: 'retired_swarm' }
   }
-  const mySwarm = callerSwarm(deps, actor)
-  const cross = isCrossSwarm(deps, actor)
   if (cls.kind === 'dm') {
-    return mySwarm === DEFAULT_SWARM || cross
-      ? { ok: true, swarm: DEFAULT_SWARM, dm: true }
-      : { ok: false, error: 'cross_swarm' }
+    const cross = isCrossSwarm(deps, actor)
+    if (mySwarm === DEFAULT_SWARM || cross) return { ok: true, swarm: DEFAULT_SWARM, dm: true }
+    reportSeedFault(deps, 'cross_swarm', mySwarm, `${actor} denied DM access to channel ${channelId}`)
+    return { ok: false, error: 'cross_swarm' }
   }
+  // seed:bridge (and its threads) may be read ONLY by callers whose home swarm is seed (§11).
+  if (cls.bridge) {
+    if (mySwarm === SEED_SWARM) return { ok: true, swarm: cls.swarm, bridge: true }
+    reportSeedFault(deps, 'cross_swarm', mySwarm, `${actor} denied access to seed:bridge channel ${channelId}`)
+    return { ok: false, error: 'cross_swarm' }
+  }
+  const cross = isCrossSwarm(deps, actor)
   if (cross || cls.swarm === mySwarm) {
     return { ok: true, swarm: cls.swarm }
   }
+  reportSeedFault(deps, 'cross_swarm', mySwarm, `${actor} denied cross-swarm access to channel ${channelId} (swarm=${cls.swarm})`)
   return { ok: false, error: 'cross_swarm' }
 }
 
@@ -421,6 +526,7 @@ function performSwarmMove(deps: Readonly<WsDeps>, name: string, oldSwarm: string
       at: now,
     })
     toAck.push(entry.id)
+    reportSeedFault(deps, 'undeliverable', oldSwarm, `msgId=${entry.id} from=${from} to=${name} reason=recipient_moved (${oldSwarm} → ${newSwarm})`, now)
     if (oldGeneral) {
       // Metadata only — never repost entry.content bodies (impl-plan-v2 / T3 consensus).
       const notice = `**[router → undelivered]** msgId=${entry.id} from=${from} to=${name} reason=recipient_moved (${oldSwarm} → ${newSwarm})`
@@ -434,14 +540,14 @@ function performSwarmMove(deps: Readonly<WsDeps>, name: string, oldSwarm: string
   if (toAck.length > 0) deps.inboxes?.accept(toAck)
 }
 
-/** Close live sessions whose swarm changed or whose alias left candidates/crossSwarm on config reload (§10.5). */
+/** Close live sessions whose swarm changed or whose alias left candidates/crossSwarm/crossAddress on config reload (§10.5, §11). */
 export function applySwarmConfigReload(deps: Readonly<WsDeps>, diff: SwarmConfigDiff): string[] {
   const cfg = deps.swarmConfig
   if (!cfg) return []
   const closed: string[] = []
   for (const slot of deps.sessions.getAllSlotInfos()) {
     const lowName = slot.name.toLowerCase()
-    const leftPrivileged = diff.leftCandidates.has(lowName) || diff.leftCrossSwarm.has(lowName)
+    const leftPrivileged = diff.leftCandidates.has(lowName) || diff.leftCrossSwarm.has(lowName) || diff.leftCrossAddress.has(lowName)
     const norm = cfg.normalizeSwarm(slot.requestedSwarm)
     const swarmChanged = !norm.ok || norm.swarm !== slot.swarm
     const candSwarm = cfg.candidateSwarm(slot.name)
@@ -1258,6 +1364,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         const ks = knownSwarm(deps, a.name)
         const candSwarm = deps.swarmConfig?.candidateSwarm(a.name)
         if ((ks !== undefined && ks !== DEFAULT_SWARM) || (candSwarm !== undefined && candSwarm !== DEFAULT_SWARM)) {
+          reportSeedFault(deps, 'cross_swarm', ks ?? candSwarm ?? DEFAULT_SWARM, `node "${parsed.node}" register rejected for "${a.name}"`)
           sendError(ws, `register rejected: cross_swarm (${a.name})`)
           return
         }
@@ -1299,6 +1406,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
           return
         }
         if (targetSwarm !== mySwarm) {
+          reportSeedFault(deps, 'cross_swarm', mySwarm, `${me} denied claim handoff to "${parsed.to}" in swarm ${targetSwarm}`)
           sendToolResult(ws, parsed.requestId, false, `cross_swarm: cannot hand off claim in swarm ${mySwarm} to "${parsed.to}" in swarm ${targetSwarm}`)
           return
         }
@@ -1332,6 +1440,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         const ownerNode = deps.nodes?.get(p.agent)?.node
         const ks = knownSwarm(deps, p.agent)
         if ((ownerNode && ownerNode !== ws.data.nodeName) || (ks !== undefined && ks !== DEFAULT_SWARM)) {
+          reportSeedFault(deps, 'cross_swarm', ks ?? DEFAULT_SWARM, `node "${ws.data.nodeName}" denied agentStatus for "${p.agent}"`)
           sendToolResult(ws, p.requestId, false, 'cross_swarm')
           return
         }
@@ -1349,6 +1458,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
           const ownerNode = deps.nodes?.get(who)?.node
           const ks = knownSwarm(deps, who)
           if ((ownerNode && ownerNode !== ws.data.nodeName) || (ks !== undefined && ks !== DEFAULT_SWARM)) {
+            reportSeedFault(deps, 'cross_swarm', ks ?? DEFAULT_SWARM, `node "${ws.data.nodeName}" denied inboxCount for "${who}"`)
             sendToolResult(ws, parsed.requestId, false, 'cross_swarm')
             return
           }
@@ -1510,6 +1620,15 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       const rawSwarm = typeof parsed.swarm === 'string' ? parsed.swarm : undefined
       const normSwarm = deps.swarmConfig ? deps.swarmConfig.normalizeSwarm(rawSwarm) : { ok: true as const, swarm: DEFAULT_SWARM }
       if (!normSwarm.ok) {
+        const callerHost = ws.data.legacyHost ??
+          (typeof parsed.host === 'string' && parsed.host.trim() ? parsed.host.trim() : undefined) ??
+          qualifiedAliasHost(parsed.name.trim()) ??
+          ws.data.remoteAddress ??
+          'unknown'
+        const callerInst = typeof parsed.instanceId === 'string' && parsed.instanceId.trim() ? parsed.instanceId.trim() : 'anon'
+        reportSeedFault(deps, 'unknown_swarm', 'unknown', `register rejected for "${parsed.name}" (swarm="${rawSwarm ?? ''}")`, {
+          rateKey: `${callerHost}:${callerInst}`,
+        })
         sendError(ws, 'register rejected: unknown_swarm')
         return
       }
@@ -1916,6 +2035,7 @@ async function handleReply(ws: WsLike, text: string, replyTo: string | undefined
 
   const swarmCheck = await assertChannelInSwarm(deps, sessionName, chatId)
   if (!swarmCheck.ok) { sendOperationError(ws, requestId, swarmCheck.error); return }
+  if (swarmCheck.bridge) { sendOperationError(ws, requestId, SEED_BRIDGE_DISPLAY_ONLY_ERROR); return }
 
   const restriction = agentPostError(deps, chatId, sessionName)
   if (restriction) { sendOperationError(ws, requestId, restriction); return }
@@ -1951,6 +2071,7 @@ function handleReact(ws: WsLike, chatId: string, messageId: string, emoji: strin
         if (!actor) { sendOperationError(ws, requestId, 'not registered'); return }
         const swarmCheck = await assertChannelInSwarm(deps, actor, chatId)
         if (!swarmCheck.ok) { sendOperationError(ws, requestId, swarmCheck.error); return }
+        if (swarmCheck.bridge) { sendOperationError(ws, requestId, SEED_BRIDGE_DISPLAY_ONLY_ERROR); return }
       }
       const ch = await fetchTextChannelOrNull(deps.client, chatId)
       if (!ch) {
@@ -2008,6 +2129,7 @@ function handleEditMessage(ws: WsLike, requestId: string, chatId: string, messag
         if (!actor) { sendToolResult(ws, requestId, false, 'not registered'); return }
         const swarmCheck = await assertChannelInSwarm(deps, actor, chatId)
         if (!swarmCheck.ok) { sendToolResult(ws, requestId, false, swarmCheck.error); return }
+        if (swarmCheck.bridge) { sendToolResult(ws, requestId, false, SEED_BRIDGE_DISPLAY_ONLY_ERROR); return }
       }
       const ch = await fetchTextChannelOrNull(deps.client, chatId)
       if (!ch) {
@@ -2091,6 +2213,7 @@ function handleFetchMessages(ws: WsLike, requestId: string, channelRef: string, 
         const swarmCheck = await assertChannelInSwarm(deps, actor, channelId)
         if (!swarmCheck.ok) { sendToolResult(ws, requestId, false, swarmCheck.error); return }
         if (requestedSwarm && swarmCheck.swarm !== targetSwarm && !swarmCheck.dm) {
+          reportSeedFault(deps, 'cross_swarm', callerSwarm(deps, actor), `${actor} fetchMessages swarm mismatch (${targetSwarm} vs ${swarmCheck.swarm})`)
           sendToolResult(ws, requestId, false, 'cross_swarm')
           return
         }
@@ -2132,6 +2255,7 @@ function handleAskUser(
         if (!actor) { sendToolResult(ws, requestId, false, 'not registered'); return }
         const swarmCheck = await assertChannelInSwarm(deps, actor, chatId)
         if (!swarmCheck.ok) { sendToolResult(ws, requestId, false, swarmCheck.error); return }
+        if (swarmCheck.bridge) { sendToolResult(ws, requestId, false, SEED_BRIDGE_DISPLAY_ONLY_ERROR); return }
       }
       const ch = await fetchTextChannelOrNull(deps.client, chatId)
       if (!ch || !('send' in ch)) {
@@ -2527,6 +2651,7 @@ const HUMAN_CHANNEL_POST_ERROR = 'Only posts to=human can use #human-questions. 
 function agentPostError(deps: Readonly<WsDeps>, channel: string, from: string, to?: string): string | undefined {
   const recipient = to?.toLowerCase()
   const core = deps.swarmChannels?.isSwarmCoreChannel(channel)
+  if (core?.role === 'bridge') return SEED_BRIDGE_DISPLAY_ONLY_ERROR
   if ((channel === deps.humanChannelId || core?.role === 'human') && recipient !== 'human') return HUMAN_CHANNEL_POST_ERROR
   const owner = directChannelOwner(deps, channel)
   if (owner && (owner !== from || (recipient && !HUMAN_TARGETS.has(recipient)))) {
@@ -2592,6 +2717,7 @@ export function handleBusPost(ws: WsLike, text: string, to: string | undefined, 
 }
 
 export function channelSubscribers(deps: Readonly<WsDeps>, channelId: string): string[] {
+  if (deps.swarmChannels?.isSwarmCoreChannel(channelId)?.role === 'bridge') return []
   const direct = directChannelOwner(deps, channelId)
   if (direct) return [direct]
   const subs = deps.subs
@@ -2637,6 +2763,7 @@ function audience(channelId: string, deps: Readonly<WsDeps>): string[] {
     return live.filter(n => subs.has(n))
   }
   const core = deps.swarmChannels?.isSwarmCoreChannel(channelId)
+  if (core?.role === 'bridge') return []
   if (core) return swarmMembers(deps, core.swarm)
   if (channelId === deps.busChannelId || channelId === deps.humanChannelId) return swarmMembers(deps, DEFAULT_SWARM)
   const live = allNames(deps)
@@ -2658,11 +2785,14 @@ async function handleChannelPost(ws: WsLike, msg: WsChannelPost, deps: Readonly<
   if (!ch) { sendOperationError(ws, requestId, `Unknown channel "${msg.channel}" (use channel_list)`); return }
   const swarmCheck = await assertChannelInSwarm(deps, caller, ch.id)
   if (!swarmCheck.ok) { sendOperationError(ws, requestId, swarmCheck.error); return }
+  if (swarmCheck.bridge) { sendOperationError(ws, requestId, SEED_BRIDGE_DISPLAY_ONLY_ERROR); return }
   if (msg.swarm && swarmCheck.swarm !== targetSwarm) {
+    reportSeedFault(deps, 'cross_swarm', callerSwarm(deps, caller), `${caller} channel_post swarm mismatch (${targetSwarm} vs ${swarmCheck.swarm})`)
     sendOperationError(ws, requestId, 'cross_swarm')
     return
   }
   if (msg.answers !== undefined && swarmCheck.swarm !== callerSwarm(deps, caller)) {
+    reportSeedFault(deps, 'cross_swarm', callerSwarm(deps, caller), `${caller} cross-swarm master answer in ${swarmCheck.swarm}`)
     sendOperationError(ws, requestId, 'cross_swarm')
     return
   }
@@ -2724,6 +2854,56 @@ function tryPublishMirror(deps: Readonly<WsDeps>, plan: PublishMirror, text: str
   return attempt
 }
 
+function resolveCrossSwarmMirror(
+  deps: Readonly<WsDeps>,
+  from: string,
+  channelId: string,
+  channelSwarm: string,
+  toLabel: string,
+  targets: readonly string[],
+): { from: string; fromSwarm: string; toLabel: string; toSwarm: string } | null {
+  if (!deps.swarmConfig?.isConfigured() || !deps.swarmConfig.hasSwarm(SEED_SWARM)) return null
+  const existingBridge = deps.swarmChannels?.bridgeChannelId(SEED_SWARM)
+  if (existingBridge && channelId === existingBridge) return null
+
+  const fromSwarm = callerSwarm(deps, from)
+  if (targets.length === 1) {
+    const targetName = targets[0]!
+    const targetSwarm = knownSwarm(deps, targetName) ?? DEFAULT_SWARM
+    if (fromSwarm === targetSwarm) return null
+    return { from, fromSwarm, toLabel: targetName, toSwarm: targetSwarm }
+  }
+  if (fromSwarm !== channelSwarm) {
+    return { from, fromSwarm, toLabel, toSwarm: channelSwarm }
+  }
+  if (targets.length > 1) {
+    const foreignSwarms = [...new Set(
+      targets
+        .map(t => knownSwarm(deps, t) ?? DEFAULT_SWARM)
+        .filter(s => s !== fromSwarm),
+    )]
+    if (foreignSwarms.length > 0) {
+      return { from, fromSwarm, toLabel, toSwarm: foreignSwarms.join(',') }
+    }
+  }
+  return null
+}
+
+async function mirrorToSeedBridge(
+  deps: Readonly<WsDeps>,
+  info: { from: string; fromSwarm: string; toLabel: string; toSwarm: string },
+  text: string,
+): Promise<void> {
+  const bridgeId = deps.seedBridgeChannel
+    ? await deps.seedBridgeChannel().catch(() => undefined)
+    : deps.swarmChannels?.bridgeChannelId(SEED_SWARM)
+  if (!bridgeId) return
+  const header = `[${info.from} (${info.fromSwarm}) → ${info.toLabel} (${info.toSwarm})]`
+  for (const part of chunk(`${header} ${text}`, deps.chunkLimit, deps.chunkMode)) {
+    await sendToDiscord(deps.client, bridgeId, part, undefined, undefined, true)
+  }
+}
+
 function postToChannel(ws: WsLike, channelId: string, channelName: string | undefined, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target, channelSwarm = DEFAULT_SWARM): void {
   const from = ws.data.sessionName!
   const requestId = typeof publish?.requestId === 'string' ? publish.requestId : undefined
@@ -2776,8 +2956,11 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   busPostTimes.set(from, times)
 
   const configured = Boolean(deps.swarmConfig?.isConfigured())
+  const explicitSwarm = Boolean(publish?.swarm)
   const sameSwarmNames = (configured ? swarmMembers(deps, channelSwarm) : allNames(deps)).filter(n => n !== from)
-  const crossNames = configured ? allNames(deps).filter(n => n !== from && isCrossSwarm(deps, n)) : []
+  const crossNames = configured
+    ? allNames(deps).filter(n => n !== from && ((!explicitSwarm && canCrossAddress(deps, from)) || canCrossAddress(deps, n)))
+    : []
   const addressable = configured ? [...new Set([...sameSwarmNames, ...crossNames])] : sameSwarmNames
   const heard = audience(channelId, deps).filter(n => n !== from)
   const chGeneralId = swarmGeneralId(deps, channelSwarm)
@@ -2785,6 +2968,9 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   const defaultLabel = channelId === chGeneralId || channelId === chHumanId ? 'all' : 'subscribers'
   const routed = routeAgentTarget(to, sameSwarmNames, addressable, heard, defaultLabel, channelSwarm, configured, deps)
   if (!routed.ok) {
+    if (configured && to) {
+      reportSeedFault(deps, 'undeliverable', channelSwarm, `${from} -> ${to}: ${routed.error}`, now)
+    }
     reply(false, routed.error)
     return
   }
@@ -2827,6 +3013,8 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   entries.forEach((entry, index) => logCommit(deps, targets[index]!, entry))
   // Prefer a Discord message reference when available, with bounded waiting
   // before delivery to agents. A mirror retry never replays agent transport.
+  const seedMirror = resolveCrossSwarmMirror(deps, from, channelId, channelSwarm, toLabel, targets)
+  if (seedMirror) void mirrorToSeedBridge(deps, seedMirror, text).catch(() => {})
   const activityTerm = coordinatorTerm(deps, ws)
   const attemptKey = JSON.stringify([key, record ? now : 'uncommitted'])
   void tryPublishMirror(deps, mirror, text, files, attemptKey).then(({ messageId, copyId }) => {
@@ -2968,6 +3156,7 @@ function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: st
   if (!saved) {
     // Distinguish cross-swarm messageId when configured (§8).
     if (configured && deps.humanMail?.get(messageId)) {
+      reportSeedFault(deps, 'cross_swarm', mySwarm, `${me} denied cross-swarm dispatch for message ${messageId}`)
       sendToolResult(ws, requestId, false, 'cross_swarm')
       return
     }
@@ -3190,6 +3379,7 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
     // Acting across swarms needs a cross-swarm admin (§4).
     const actorSwarm = knownSwarm(deps, msg.session) ?? DEFAULT_SWARM
     if (actorSwarm !== callerSwarm(deps, caller) && !isCrossSwarm(deps, caller)) {
+      reportSeedFault(deps, 'cross_swarm', callerSwarm(deps, caller), `${caller} denied admin op for ${msg.session} (swarm=${actorSwarm})`)
       sendToolResult(ws, msg.requestId, false, 'cross_swarm')
       return
     }
@@ -3271,6 +3461,10 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
       if (msg.swarm && check.swarm !== targetSwarm) { sendToolResult(ws, msg.requestId, false, 'cross_swarm'); return }
       if (configured && directChannelOwner(deps, channel.id)) { sendToolResult(ws, msg.requestId, false, 'direct_channel_managed'); return }
       const topicCore = deps.swarmChannels?.isSwarmCoreChannel(channel.id)
+      if (check.bridge || topicCore?.role === 'bridge') {
+        sendToolResult(ws, msg.requestId, false, SEED_BRIDGE_DISPLAY_ONLY_ERROR)
+        return
+      }
       const caller = ws.data.sessionName
       const current = caller && (sender
         ? deps.inboxes && nativeConnection(deps.inboxes, sender) && deps.inboxes.key(caller) === identityKey(sender)
@@ -3337,6 +3531,7 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
     const chCore = deps.swarmChannels?.isSwarmCoreChannel(ch.id)
     const isCoreGeneral = ch.id === deps.busChannelId || chCore?.role === 'general'
     const isCoreHuman = ch.id === deps.humanChannelId || chCore?.role === 'human'
+    const isCoreBridge = Boolean(chCheck.bridge || chCore?.role === 'bridge')
     // Without config, keep today's BUS_CHANNEL note+success short-circuit before channelArchive (m1).
     if (!configured && ch.id === deps.busChannelId) {
       sendToolResult(ws, msg.requestId, true, JSON.stringify({ ...ch, note: 'default bus channel: every session always receives it' }))
@@ -3345,12 +3540,17 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
     if (msg.type === 'channelArchive') {
       if (isCoreGeneral) { sendToolResult(ws, msg.requestId, false, 'cannot archive the general bus channel'); return }
       if (isCoreHuman) { sendToolResult(ws, msg.requestId, false, 'cannot archive the human channel'); return }
+      if (isCoreBridge) { sendToolResult(ws, msg.requestId, false, 'cannot archive seed:bridge'); return }
       const repl = msg.replacement ? await ops.resolve(msg.replacement, chCheck.swarm) : null
       if (msg.replacement && !repl) { sendToolResult(ws, msg.requestId, false, `Unknown replacement channel "${msg.replacement}"`); return }
       if (repl) {
         const replCheck = await assertChannelInSwarm(deps, me, repl.id)
         if (!replCheck.ok) { sendToolResult(ws, msg.requestId, false, replCheck.error); return }
         if (replCheck.swarm !== chCheck.swarm) { sendToolResult(ws, msg.requestId, false, 'cross_swarm'); return }
+        if (replCheck.bridge || deps.swarmChannels?.isSwarmCoreChannel(repl.id)?.role === 'bridge') {
+          sendToolResult(ws, msg.requestId, false, SEED_BRIDGE_DISPLAY_ONLY_ERROR)
+          return
+        }
       }
       if (repl?.id === ch.id) { sendToolResult(ws, msg.requestId, false, 'replacement is the same channel'); return }
       const note = `ARCHIVED by ${me}${repl ? ` — continue in #${repl.name} (${repl.id})` : ''}`
@@ -3359,6 +3559,10 @@ async function handleChannelOp(ws: WsLike, msg: { type: string; requestId: strin
       subs.moveChannel(ch.id, repl?.id)
       sendToDiscord(deps.client, ch.id, `**${note}**`)
       sendToolResult(ws, msg.requestId, true, JSON.stringify({ ...ch, archived: true, movedSubscribers: moved, ...(repl && { replacement: repl }) }))
+      return
+    }
+    if (isCoreBridge) {
+      sendToolResult(ws, msg.requestId, false, SEED_BRIDGE_DISPLAY_ONLY_ERROR)
       return
     }
     if (isCoreGeneral) {

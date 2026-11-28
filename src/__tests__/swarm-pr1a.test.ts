@@ -150,7 +150,7 @@ describe('SwarmConfig', () => {
       swarms: { cfd: {} },
       retired: ['cfd'],
     })).toThrow(/both swarms and retired/)
-    // crossSwarm alias as non-default candidate
+    // crossSwarm alias as non-default candidate stays rejected (§10.5); masters use crossAddress (§11)
     expect(() => parseSwarmConfig({
       swarms: { cfd: { candidates: [{ alias: 'claude@mac:boss', priority: 1 }] } },
       crossSwarm: ['claude@mac:boss'],

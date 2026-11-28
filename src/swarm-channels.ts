@@ -11,13 +11,14 @@
 
 import { ChannelType } from 'discord.js'
 import { agentChannelSlug, agentChannelTopic, type AgentChannelOps, type AgentChannels } from './agent-channels.js'
-import { DEFAULT_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-config.js'
+import { DEFAULT_SWARM, SEED_SWARM, type SwarmConfig, type SwarmConfigDiff } from './swarm-config.js'
 import type { Subscriptions } from './subscriptions.js'
 import type { ChannelOps } from './ws.js'
 
 export const ACTIVE_AGENT_CATEGORY = 'Agents'
 export const ARCHIVED_AGENT_CATEGORY = 'Agents (archived)'
 export const MAX_CHANNELS_PER_CATEGORY = 48
+export const SEED_BRIDGE_CHANNEL = 'bridge'
 
 export interface GuildChannelLike {
   readonly id: string
@@ -56,7 +57,7 @@ export interface ChannelClientLike {
 }
 
 export type ChannelSwarmResult =
-  | { readonly kind: 'swarm'; readonly swarm: string; readonly archived: boolean }
+  | { readonly kind: 'swarm'; readonly swarm: string; readonly archived: boolean; readonly bridge?: boolean }
   | { readonly kind: 'retired'; readonly swarm: string; readonly archived: boolean }
   | { readonly kind: 'dm' }
   | { readonly kind: 'unknown' }
@@ -123,6 +124,7 @@ export class SwarmChannels {
   private startupRetryTimer: ReturnType<typeof setTimeout> | null = null
   private startupRetryAttempt = 0
   private overflowTail: Promise<unknown> = Promise.resolve()
+  private seedBridgeInFlight: Promise<string | undefined> | null = null
   private lastChannelFetch = 0
   private stopped = false
 
@@ -513,7 +515,9 @@ export class SwarmChannels {
           return { kind: 'swarm', swarm: DEFAULT_SWARM, archived: false }
         }
         this.lastSeenSwarm.set(ch.id, parsed.id)
-        return { kind: 'swarm', swarm: parsed.id, archived: parsed.archived }
+        const isBridge = parsed.id === SEED_SWARM && !parsed.archived &&
+          ch.type === ChannelType.GuildText && ch.name.toLowerCase() === SEED_BRIDGE_CHANNEL
+        return { kind: 'swarm', swarm: parsed.id, archived: parsed.archived, ...(isBridge && { bridge: true }) }
       }
     }
 
@@ -594,7 +598,50 @@ export class SwarmChannels {
     return found ?? undefined
   }
 
-  private findSwarmCoreChannel(swarm: string, role: 'general' | 'human'): string | undefined {
+  /** Resolve `<swarm>:bridge` channel id from cache (oldest id wins on duplicates; §11). */
+  bridgeChannelId(swarm = SEED_SWARM): string | undefined {
+    if (!this.initialFetchDone || !this.guild) return undefined
+    return this.findSwarmCoreChannel(swarm, SEED_BRIDGE_CHANNEL)
+  }
+
+  /** Lazily ensure `seed:bridge` exists (only when `seed` swarm is configured and ready; single-flight; §11). */
+  async ensureSeedBridge(getGuild: () => Promise<GuildLike>): Promise<string | undefined> {
+    if (!this.deps.config.isConfigured() || !this.deps.config.hasSwarm(SEED_SWARM) || !this.isSwarmReady(SEED_SWARM)) {
+      return undefined
+    }
+    const existing = this.bridgeChannelId(SEED_SWARM)
+    if (existing) return existing
+    if (this.seedBridgeInFlight) return this.seedBridgeInFlight
+    const task = (async (): Promise<string | undefined> => {
+      try {
+        const guild = await getGuild()
+        this.guild ??= guild
+        return await this.withCategorySlot(guild, SEED_SWARM, undefined, async (parent) => {
+          const again = this.findSwarmCoreChannel(SEED_SWARM, SEED_BRIDGE_CHANNEL)
+          if (again) return again
+          const created = await guild.channels.create({
+            name: SEED_BRIDGE_CHANNEL,
+            type: ChannelType.GuildText,
+            topic: 'Cross-swarm mirror (display-only; wakes no agents)',
+            parent,
+            reason: 'agent-bus seed:bridge lazy provision',
+          })
+          guild.channels.cache.set?.(created.id, created)
+          this.lastSeenSwarm.set(created.id, SEED_SWARM)
+          return created.id
+        })
+      } catch (err: unknown) {
+        process.stderr.write(`discord channel: could not provision seed:bridge: ${err instanceof Error ? err.message : String(err)}\n`)
+        return undefined
+      } finally {
+        this.seedBridgeInFlight = null
+      }
+    })()
+    this.seedBridgeInFlight = task
+    return task
+  }
+
+  private findSwarmCoreChannel(swarm: string, role: string): string | undefined {
     if (!this.guild || !this.deps.config.hasSwarm(swarm)) return undefined
     const all = [...this.guild.channels.cache.values()]
     const catIds = new Set(
@@ -608,8 +655,8 @@ export class SwarmChannels {
     return matches[0]?.id
   }
 
-  /** Identify whether `channelId` is `<swarm>:general` or `<swarm>:human`. */
-  isSwarmCoreChannel(channelId: string): { swarm: string; role: 'general' | 'human' } | null {
+  /** Identify whether `channelId` is `<swarm>:general`, `<swarm>:human`, or `seed:bridge`. */
+  isSwarmCoreChannel(channelId: string): { swarm: string; role: 'general' | 'human' | 'bridge' } | null {
     if (channelId === this.deps.busChannelId) return { swarm: DEFAULT_SWARM, role: 'general' }
     if (channelId === this.deps.humanChannelId) return { swarm: DEFAULT_SWARM, role: 'human' }
     if (!this.deps.config.isConfigured() || !this.initialFetchDone) return null
@@ -617,6 +664,9 @@ export class SwarmChannels {
     if (cls.kind !== 'swarm' || cls.archived || cls.swarm === DEFAULT_SWARM) return null
     if (this.generalChannelId(cls.swarm) === channelId) return { swarm: cls.swarm, role: 'general' }
     if (this.humanChannelId(cls.swarm) === channelId) return { swarm: cls.swarm, role: 'human' }
+    if (cls.swarm === SEED_SWARM && (cls.bridge || this.bridgeChannelId(SEED_SWARM) === channelId)) {
+      return { swarm: SEED_SWARM, role: 'bridge' }
+    }
     return null
   }
 
@@ -651,10 +701,20 @@ export class SwarmChannels {
       for (const chId of this.deps.subs.channels()) {
         const ch = this.guild.channels.cache.get(chId)
         if (ch?.parentId && this.refusedCategories.has(ch.parentId)) continue
-        if (this.isSwarmCoreChannel(chId)) continue
+        const core = this.isSwarmCoreChannel(chId)
+        if (core && core.role !== 'bridge') continue
         if (this.deps.agentChannels?.owner(chId)) continue
         const cls = this.classifyChannel(chId)
         if (cls.kind === 'unknown') continue // Never drop on unknown (§10.4)
+        if (core?.role === 'bridge' || (cls.kind === 'swarm' && cls.bridge)) {
+          for (const sub of this.deps.subs.subscribers(chId)) {
+            if (this.deps.subs.remove(sub, chId)) droppedSubs++
+          }
+          for (const identity of this.deps.subs.nativeSubscribers(chId)) {
+            if (this.deps.subs.remove('', chId, identity)) droppedSubs++
+          }
+          continue
+        }
         const targetSwarm = cls.kind === 'swarm' ? cls.swarm : null
 
         for (const sub of this.deps.subs.subscribers(chId)) {
@@ -725,7 +785,8 @@ export class SwarmChannels {
     if (cls.kind === 'retired' || cls.kind === 'unknown') return 'drop'
     if (cls.swarm !== DEFAULT_SWARM) {
       // Archived drop applies only to non-default swarm categories (M4: archived #26 default channels stay inbound).
-      if (cls.archived) return 'drop'
+      // seed:bridge (and its threads) is display-only: drop human posts so nothing wakes (§11).
+      if (cls.archived || cls.bridge) return 'drop'
       // Active non-default swarms route to 'bus' even when BUS_CHANNEL is unset (impl-plan-v2 #30-1).
       return 'bus'
     }
@@ -787,6 +848,9 @@ export class SwarmChannels {
       create: async (name: string, topic?: string, swarm = DEFAULT_SWARM) => {
         const clean = name.replace(/^#/, '').trim()
         if (swarm !== DEFAULT_SWARM && (clean.toLowerCase() === 'general' || clean.toLowerCase() === 'human')) {
+          throw new Error('reserved_swarm_channel')
+        }
+        if (swarm === SEED_SWARM && clean.toLowerCase() === SEED_BRIDGE_CHANNEL) {
           throw new Error('reserved_swarm_channel')
         }
         const guild = await getGuild()
