@@ -579,6 +579,14 @@ function logCommit(deps: Readonly<WsDeps>, name: string, entry: InboxEntry): voi
   process.stderr.write(`deliver ${entry.id} ${safe(from)} -> ${safe(entry.key)} state=${entry.state} path=${path}\n`)
 }
 
+/** Rewrite default-swarm channel references in rules text for non-default swarms (`#human-questions` -> `<swarm>:human`). */
+export function formatRulesForSwarm(text: string, swarm: string): string {
+  if (swarm === DEFAULT_SWARM) return text
+  return text
+    .replace(/#human-questions\b/g, `${swarm}:human`)
+    .replace(/\bthe #general topic\b/g, `the ${swarm}:general topic`)
+}
+
 function sendRulesOnce(deps: Readonly<WsDeps>, name: string): void {
   const r = deps.rules?.()
   if (!r || r.seen(name)) return
@@ -586,7 +594,9 @@ function sendRulesOnce(deps: Readonly<WsDeps>, name: string): void {
   const generalId = swarm === DEFAULT_SWARM ? deps.busChannelId : deps.swarmGeneralChannel?.(swarm)
   // Defer until <swarm>:general exists (§10.4).
   if (swarm !== DEFAULT_SWARM && !generalId) return
-  if (deliver(deps, name, r.text, { source: 'agent-bus', from: 'router', user: 'router', to: name, channel: 'rules', chat_id: generalId })) {
+  const text = formatRulesForSwarm(r.text, swarm)
+  const channel = swarm === DEFAULT_SWARM ? 'rules' : 'general'
+  if (deliver(deps, name, text, { source: 'agent-bus', from: 'router', user: 'router', to: name, channel, chat_id: generalId })) {
     r.markSeen(name)
   }
 }
