@@ -221,6 +221,14 @@ The bus subscriber policy governs routing through the bot. Discord channel visib
 
 ## Channel topic permissions
 
+### Swarm masters
+
+Set a swarm’s `candidates` in `swarms-config.json` to exact push-session aliases with numeric priorities, then register those sessions with `DISCORD_ROLE=master`. The lowest numeric priority wins a vacancy. A returning candidate leaves the current master in place. Use multiple hosts for failover.
+
+The router gives untargeted work to the elected master with the post’s `message_id` and `term`. The master can call `assign` with an exact owner or use `bus_post` or `channel_post` with `to=human`, `answers=<message_id>`, and the term. Explicit addresses continue to go directly to agents. With no configured default candidates, default channels keep their dispatcher and channel-owner behavior.
+
+When a swarm has no live master after 30 seconds, reply to the queued post or its notice with `!fallback` to broadcast the original work to eligible live agents or `@<seat>` to send it to one seat. Cross-swarm operators can use `bus_demote`. A human operator can type `demote` in the swarm’s channel. Set `DISCORD_OPERATOR_ID` when more than one human ID is allowlisted. Add a swarm ID to the top-level `paused` array in the config to stop its sessions and reject registration. Remove it from the array, then start the sessions again to resume.
+
 `channel_set_topic` uses registered identities for edits. Channel creators are recorded automatically when their identity is available. To allow additional edits, set `DISCORD_TOPIC_ADMIN_IDENTITIES` to a JSON array of identity keys, or `DISCORD_TOPIC_CHANNEL_OWNERS` to a JSON object mapping Discord channel IDs to identity keys. Topic edits to the default bus and human-questions channel require a native topic admin. The topic admin list ignores legacy keys.
 
 Identity keys use `legacy:["host","instanceId"]` for a legacy client or `native:["host","user","kind","conversationId"]` for a native gateway agent. Legacy host and instance fields are self-declared. Legacy ownership of ordinary topic channels is only as strong as the router secret. Use a stable `DISCORD_INSTANCE_ID` when configuring a legacy identity.

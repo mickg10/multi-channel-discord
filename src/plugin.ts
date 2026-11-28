@@ -1370,6 +1370,28 @@ export async function startPlugin(): Promise<void> {
         },
       },
       {
+        name: 'assign',
+        description: 'Swarm master only. Assign a routed human post to an exact session in this swarm.',
+        inputSchema: {
+          type: 'object' as const,
+          properties: {
+            message_id: { type: 'string', description: 'message_id of the routed human post' },
+            owner: { type: 'string', description: 'Exact session name' },
+            term: { type: 'number', description: 'Election term from the routed message metadata' },
+          },
+          required: ['message_id', 'owner', 'term'],
+        },
+      },
+      {
+        name: 'bus_demote',
+        description: 'Cross-swarm operator only. Demote a swarm’s incumbent master.',
+        inputSchema: {
+          type: 'object' as const,
+          properties: { swarm: { type: 'string' }, alias: { type: 'string' } },
+          required: ['swarm'],
+        },
+      },
+      {
         name: 'bus_post',
         description: 'Send a message to another AI agent (or all agents) over the shared Discord agent bus. The message is also shown in the bus channel for the human.',
         inputSchema: {
@@ -1378,6 +1400,8 @@ export async function startPlugin(): Promise<void> {
             text: { type: 'string', description: 'Message text' },
             to: { type: 'string', description: 'Exact session name (see bus_sessions). "human" answers the human only. "all" wakes every other session. Omit to mirror in the channel without waking anyone. A prefix is rejected.' },
             files: { type: 'array', items: { type: 'string' }, description: 'Absolute paths of local files to attach (max 4, 10 MB each). Uploaded inline; the human sees them in Discord.' },
+            answers: { type: 'string', description: 'Master only: message_id of the human post being answered with to=human' },
+            term: { type: 'number', description: 'Election term from the routed message metadata' },
             swarm: { type: 'string', description: 'Target swarm (cross-swarm sessions only)' },
           },
           required: ['text'],
@@ -1393,6 +1417,8 @@ export async function startPlugin(): Promise<void> {
             text: { type: 'string' },
             to: { type: 'string', description: 'Optional session name/prefix, or "human"' },
             files: { type: 'array', items: { type: 'string' }, description: 'Absolute paths of local files to attach (max 4, 10 MB each)' },
+            answers: { type: 'string', description: 'Master only: message_id of the human post being answered with to=human' },
+            term: { type: 'number', description: 'Election term from the routed message metadata' },
             swarm: { type: 'string', description: 'Target swarm (cross-swarm sessions only)' },
           },
           required: ['channel', 'text'],
@@ -1671,16 +1697,30 @@ export async function startPlugin(): Promise<void> {
             return { content: [{ type: 'text', text: name }] }
           } finally { renamePending = false }
         }
+        case 'assign': {
+          if (typeof args.message_id !== 'string' || typeof args.owner !== 'string' || !Number.isSafeInteger(args.term)) {
+            throw new Error('assign requires message_id, owner, and term')
+          }
+          const result = await sendToolRequest({ type: 'masterAssign', msgId: args.message_id, owner: args.owner, term: args.term as number })
+          return { content: [{ type: 'text', text: result }] }
+        }
+        case 'bus_demote': {
+          if (typeof args.swarm !== 'string') throw new Error('swarm required')
+          const result = await sendToolRequest({ type: 'masterDemote', swarm: args.swarm, ...(typeof args.alias === 'string' && { alias: args.alias }) })
+          return { content: [{ type: 'text', text: result }] }
+        }
         case 'bus_post': {
           const to = args.to as string | undefined
           const inline = inlineFiles(args.files)
-          await sendToolRequest({ type: 'busPost', text: args.text as string, ...(to && { to }), ...(swarmArg && { swarm: swarmArg }), ...(inline.length && { files: inline }) })
+          const result = await sendToolRequest({ type: 'busPost', text: args.text as string, ...(to && { to }), ...(swarmArg && { swarm: swarmArg }), ...(typeof args.answers === 'string' && { answers: args.answers, term: args.term as number }), ...(inline.length && { files: inline }) })
+          if (typeof args.answers === 'string') return { content: [{ type: 'text', text: result }] }
           return { content: [{ type: 'text', text: `Posted to ${to ?? 'all agents'} as ${currentName}${inline.length ? ` with ${inline.length} file(s)` : ''}` }] }
         }
         case 'channel_post': {
           const to = args.to as string | undefined
           const inline = inlineFiles(args.files)
-          await sendToolRequest({ type: 'channelPost', channel: args.channel as string, text: args.text as string, ...(to && { to }), ...(swarmArg && { swarm: swarmArg }), ...(inline.length && { files: inline }) })
+          const result = await sendToolRequest({ type: 'channelPost', channel: args.channel as string, text: args.text as string, ...(to && { to }), ...(swarmArg && { swarm: swarmArg }), ...(typeof args.answers === 'string' && { answers: args.answers, term: args.term as number }), ...(inline.length && { files: inline }) })
+          if (typeof args.answers === 'string') return { content: [{ type: 'text', text: result }] }
           return { content: [{ type: 'text', text: `Posted in ${String(args.channel)}${to ? ` to ${to}` : ''} as ${currentName}${inline.length ? ` with ${inline.length} file(s)` : ''}` }] }
         }
         case 'channel_list': {

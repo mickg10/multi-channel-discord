@@ -22,6 +22,7 @@ interface ElectionDeps<Connection> {
   readonly save: (swarm: string, record: MasterRecord) => void
   readonly change: (swarm: string, record: MasterRecord) => void
   readonly fence: (connection: Connection) => void
+  readonly current?: (connection: Connection) => boolean
 }
 
 interface RegisteredCandidate<Connection> {
@@ -88,6 +89,24 @@ export class SwarmElection<Connection extends object> {
     return this.view(swarm, now)
   }
 
+  holder(swarm: string): MasterRecord { return this.group(swarm).record }
+
+  connection(swarm: string): Connection | undefined { return this.group(swarm).holder?.connection }
+
+  registeredConnection(connection: Connection): boolean { return this.registered.has(connection) }
+
+  rotate(swarm: string, exclude: ReadonlySet<string>, now = Date.now()): ElectionView<Connection> {
+    const current = this.view(swarm, now)
+    const group = this.group(swarm)
+    if (current.state !== 'master') return current
+    const winner = this.pick(group, this.priorities(swarm), candidate =>
+      candidate.alias !== current.alias && !exclude.has(candidate.alias),
+    )
+    if (!winner) return current
+    this.promote(swarm, group, winner)
+    return this.elected(group, winner)
+  }
+
   authorize(swarm: string, connection: Connection, term: number, now = Date.now()): void {
     const elected = this.view(swarm, now)
     if (elected.state !== 'master' || elected.connection !== connection || elected.term !== term) throw new Error('stale_term')
@@ -98,10 +117,11 @@ export class SwarmElection<Connection extends object> {
     const priorities = this.priorities(swarm)
     for (const candidate of group.contenders.values()) {
       const expired = now - candidate.lastSeen >= MASTER_LIVENESS_MS
-      if (!expired && priorities.has(candidate.alias)) continue
+      const replaced = this.deps.current?.(candidate.connection) === false
+      if (!expired && !replaced && priorities.has(candidate.alias)) continue
       const wasHolder = group.holder === candidate
       this.remove(group, candidate)
-      if (expired || wasHolder) this.fence(candidate.connection)
+      if (expired || replaced || wasHolder) this.fence(candidate.connection)
     }
     if (group.holder) return this.elected(group, group.holder)
     if (group.heldUntil !== undefined) {
@@ -115,17 +135,24 @@ export class SwarmElection<Connection extends object> {
       }
       group.heldUntil = undefined
     }
-    const winner = [...group.contenders.values()].sort((a, b) =>
+    const winner = this.pick(group, priorities)
+    if (winner || group.record.master !== null) this.promote(swarm, group, winner)
+    return winner ? this.elected(group, winner) : { state: 'vacant', term: group.record.term }
+  }
+
+  private pick(group: SwarmElectionState<Connection>, priorities: Map<string, number>,
+    eligible: (candidate: RegisteredCandidate<Connection>) => boolean = () => true): RegisteredCandidate<Connection> | undefined {
+    return [...group.contenders.values()].filter(eligible).sort((a, b) =>
       priorities.get(a.alias)! - priorities.get(b.alias)! || a.order - b.order,
     )[0]
-    if (winner || group.record.master !== null) {
-      const record = { master: winner?.alias ?? null, term: group.record.term + 1 }
-      this.deps.save(swarm, record)
-      group.record = record
-      group.holder = winner
-      this.deps.change(swarm, record)
-    }
-    return winner ? this.elected(group, winner) : { state: 'vacant', term: group.record.term }
+  }
+
+  private promote(swarm: string, group: SwarmElectionState<Connection>, winner?: RegisteredCandidate<Connection>): void {
+    const record = { master: winner?.alias ?? null, term: group.record.term + 1 }
+    this.deps.save(swarm, record)
+    group.record = record
+    group.holder = winner
+    this.deps.change(swarm, record)
   }
 
   private group(swarm: string): SwarmElectionState<Connection> {

@@ -36,6 +36,7 @@ interface PublishRecord {
   readonly result: PublishResult
   readonly at: number
   readonly mirror?: PublishMirror
+  readonly durable?: true
 }
 
 interface CompactionLimits { records: number; bytes: number }
@@ -52,6 +53,7 @@ type Record =
   | { op: 'remember'; name: string; conv: string }
   | { op: 'release'; alias: string }
   | { op: 'renameLegacy'; name: string; ids: string[]; conv?: string }
+  | { op: 'forgetPublish'; key: string }
   | { op: 'publishMirrored'; key: string; at: number; messageId: string }
   | { op: 'counter'; key: string; n: number }
   | { op: 'receiptKey'; key: string }
@@ -122,7 +124,7 @@ export class Inboxes {
   private compact(file: string): void {
     const now = Date.now()
     for (const [key, publish] of this.publishes) {
-      if (now - publish.at >= PUBLISH_TTL_MS) this.publishes.delete(key)
+      if (!publish.durable && now - publish.at >= PUBLISH_TTL_MS) this.publishes.delete(key)
     }
     const records: Record[] = [
       { op: 'receiptKey', key: this.receiptKey.toString('hex') },
@@ -278,6 +280,7 @@ export class Inboxes {
         if (typeof record.key !== 'string' || !/^[a-f0-9]{64}$/.test(record.key)) throw new Error('Invalid receipt signing key')
         this.receiptKey = Buffer.from(record.key, 'hex')
         break
+      case 'forgetPublish': this.publishes.delete(record.key); break
       case 'publishMirrored': {
         const publish = this.publishes.get(record.key)
         if (publish?.at !== record.at || !publish.mirror) break
@@ -314,8 +317,12 @@ export class Inboxes {
   key(alias: string): string { const target = this.target(alias); return target ? identityKey(target) : alias }
   publish(key: string, now = Date.now()): PublishRecord | undefined {
     const publish = this.publishes.get(key)
-    if (!publish || now - publish.at >= PUBLISH_TTL_MS) return undefined
+    if (!publish || (!publish.durable && now - publish.at >= PUBLISH_TTL_MS)) return undefined
     return publish
+  }
+
+  forgetPublish(key: string): void {
+    if (this.publishes.get(key)?.durable) this.append({ op: 'forgetPublish', key })
   }
 
   publishMirrored(key: string, at: number, messageId: string): void {

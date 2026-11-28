@@ -1,3 +1,5 @@
+import { SwarmCoordinator } from './swarm-coordinator.js'
+import { MasterPosts } from './master-posts.js'
 import { PING_MS, SILENCE_MS } from './keepalive.js'
 import { lifecycleLine, type LifecycleFields } from './lifecycle.js'
 /**
@@ -61,6 +63,8 @@ import { join, basename } from 'node:path'
 export interface WsData {
   closeHandled?: boolean
   lastPongAt?: number
+  fenceMaster?: () => void
+  masterFenced?: boolean
   /** Application activity after the client opts into app heartbeats. */
   appSeenAt?: number
   closeReason?: string
@@ -149,6 +153,7 @@ export interface WsDeps {
   /** conversationId from register. Survives disconnect so a held approval keeps its owner. */
   readonly conversations?: Conversations
   /** Multi-swarm configuration (`swarms-config.json`). Absent/unconfigured = everything is default. */
+  readonly coordinator?: SwarmCoordinator<WsData>
   readonly swarmConfig?: SwarmConfig
   /** Name -> swarm journal (`agent-swarms.json`). */
   readonly swarmJournal?: SwarmJournal
@@ -442,6 +447,11 @@ export function applySwarmConfigReload(deps: Readonly<WsDeps>, diff: SwarmConfig
     const invalidProtected =
       (cfg.isCrossSwarm(slot.name) && slot.swarm !== DEFAULT_SWARM) ||
       (candSwarm !== undefined && candSwarm !== slot.swarm)
+    if (cfg.isPaused(slot.swarm) || cfg.isRetired(slot.swarm)) {
+      killSession(deps, slot.name, cfg.isRetired(slot.swarm) ? 'swarm_retired' : 'swarm_paused')
+      closed.push(slot.name)
+      continue
+    }
     if (!leftPrivileged && !swarmChanged && !invalidProtected) continue
     deps.sessions.closeSessionSockets(slot.name)
     pullSessions.delete(slot.name)
@@ -495,8 +505,14 @@ function admission(deps: Readonly<WsDeps>, name: string, meta: ChannelMeta): Cha
 
 // Legacy push has no recipient receipt. A successful transport send is its acceptance point.
 function pushLegacy(deps: Readonly<WsDeps>, name: string, entry: InboxEntry): void {
+  if (!masterEntryCurrent(deps, name, entry)) { deps.inboxes?.accept([entry.id]); return }
+  const meta = { ...entry.meta, queued_at: entry.at, bus_msg_id: entry.id }
   try {
-    if (!deps.sessions.routeToSession(name, entry.content, { ...entry.meta, queued_at: entry.at, bus_msg_id: entry.id })) return
+    if (entry.meta.routed === 'master') {
+      const candidate = deps.coordinator?.election.connection(entry.swarm ?? DEFAULT_SWARM)
+      if (!candidate?.sendCallback || !deps.sessions.isPrimarySender(name, candidate.sendCallback)) return
+      candidate.sendCallback(JSON.stringify({ type: 'message', content: entry.content, meta }))
+    } else if (!deps.sessions.routeToSession(name, entry.content, meta)) return
   } catch { return }
   deps.inboxes?.accept([entry.id])
 }
@@ -677,8 +693,115 @@ async function fetchTextChannelOrNull(client: Client, channelId: string): Promis
 }
 
 export function inboxError(err: unknown): string {
-  return err instanceof Error && /^(inbox_full|inbox_commit_failed|invalid_receipt|unknown_message|invalid_wake_transition|wake_already_pending|publish_payload_mismatch)$/.test(err.message)
+  return err instanceof Error && /^(stale_term|already_disposed|unknown_master_post|empty_answer|unknown_swarm|swarm_paused|inbox_full|inbox_commit_failed|invalid_receipt|unknown_message|invalid_wake_transition|wake_already_pending|publish_payload_mismatch)$/.test(err.message)
     ? err.message : 'request_failed'
+}
+
+export function createSwarmCoordinator(stateDir: string, getDeps: () => Readonly<WsDeps>, now = Date.now): SwarmCoordinator<WsData> {
+  return new SwarmCoordinator(new MasterPosts(stateDir), {
+    candidates: swarm => getDeps().swarmConfig?.candidatesFor(swarm) ?? [],
+    swarms: () => {
+      const config = getDeps().swarmConfig
+      return config?.isConfigured() ? [DEFAULT_SWARM, ...config.swarmIds()] : []
+    },
+    paused: swarm => {
+      const config = getDeps().swarmConfig
+      return !config?.isConfigured() || (swarm !== DEFAULT_SWARM && !config.hasSwarm(swarm)) || config.isPaused(swarm)
+    },
+    fence: data => data.fenceMaster?.(),
+    current: data => Boolean(data.sessionName && data.sendCallback &&
+      getDeps().sessions.isPrimarySender(data.sessionName, data.sendCallback)),
+    enqueue: (post, recipients, key, route, term) => {
+      const deps = getDeps()
+      const inboxes = deps.inboxes
+      if (!inboxes) throw new Error('inbox_commit_failed')
+      if (inboxes.publish(key)) return
+      const messages = recipients.flatMap(name => {
+        if (knownSwarm(deps, name) !== post.swarm) return []
+        const meta = admission(deps, name, {
+          ...post.meta, to: name, routed: route, question_id: post.id,
+          ...(term !== undefined && { term: String(term), swarm: post.swarm }),
+        })
+        return meta ? [{ name, content: post.text, meta, swarm: post.swarm }] : []
+      })
+      if (route === 'master' && !messages.length) throw new Error('unknown_target')
+      const entries = inboxes.commit(messages, {
+        key, result: { publish_id: key, committed: messages.map(message => message.name) }, at: now(), durable: true,
+      })
+      entries.forEach((entry, index) => {
+        const name = messages[index]!.name
+        logCommit(deps, name, entry)
+        try { transport(deps, name, entry) } catch { /* The inbox commit already owns delivery. */ }
+      })
+    },
+    forget: key => getDeps().inboxes?.forgetPublish(key),
+    publish: async (post, kind, text, attempted, onAttempt, files) => {
+      const deps = getDeps()
+      const chatId = post.meta.chat_id
+      if (!chatId) throw new Error('swarm_not_ready')
+      const channel = deps.swarmChannels?.classifyChannel(chatId)
+      if (channel && channel.kind !== 'swarm') throw new Error('swarm_not_ready')
+      if (channel?.kind === 'swarm' && channel.swarm !== post.swarm) return 'uncertain'
+      const copy = kind === 'answer-copy'
+      const human = swarmHumanId(deps, post.swarm)
+      if (copy && (!human || human === chatId)) return 'published'
+      const destination = copy || kind === 'silent' || kind === 'overdue' || kind === 'uncertain' ? human ?? chatId : chatId
+      if (copy) {
+        const src = post.meta.channel
+        text = src ? text.replace(']** ', `]** (from #${src}) `) : text
+      }
+      const ch = await fetchTextChannelOrNull(deps.client, destination)
+      if (!ch || !('send' in ch)) throw new Error('discord_unavailable')
+      const chunks = chunk(text, deps.chunkLimit, deps.chunkMode)
+      if (attempted !== undefined && now() - attempted >= 60_000) {
+        if (destination !== chatId || chunks.length !== 1 || files?.length) return 'uncertain'
+        const recent = await ch.messages.fetch({ limit: 100 })
+        const found = recent.some(message => message.author.id === deps.client.user?.id &&
+          message.reference?.messageId === post.id && message.content === text)
+        return found ? 'published' : 'uncertain'
+      }
+      onAttempt()
+      for (const [index, content] of chunks.entries()) {
+        const nonce = createHash('sha256').update(JSON.stringify([post.swarm, post.id, kind, index])).digest('hex').slice(0, 25)
+        const sent = await ch.send({
+          content, nonce, enforceNonce: true, allowedMentions: { parse: [], repliedUser: false },
+          ...(index === 0 && files?.length && { files: files.map(file => ({ name: file.name, attachment: Buffer.from(file.data, 'base64') })) }),
+          ...(destination === chatId && index === 0 && { reply: { messageReference: post.id, failIfNotExists: true } }),
+        })
+        noteSent(sent.id)
+      }
+      return 'published'
+    },
+    announce: async (swarm, text) => {
+      const deps = getDeps()
+      const channel = swarmGeneralId(deps, swarm)
+      if (!channel || !deps.client.isReady()) throw new Error('swarm_not_ready')
+      if (!await sendToDiscord(deps.client, channel, text, undefined, undefined, true)) throw new Error('discord_unavailable')
+    },
+    report: error => process.stderr.write(`swarm coordinator: ${inboxError(error)}\n`),
+  }, now)
+}
+
+function masterEntryCurrent(deps: Readonly<WsDeps>, name: string, entry: InboxEntry): boolean {
+  if (entry.meta.routed !== 'master') return true
+  const swarm = entry.swarm ?? DEFAULT_SWARM
+  const d = deps.coordinator?.get(swarm, entry.meta.message_id ?? '')?.disposition
+  const current = deps.coordinator?.election.holder(swarm)
+  return !d && current?.master === name && String(current.term) === entry.meta.term
+}
+
+function coordinatorTerm(deps: Readonly<WsDeps>, ws: WsLike): number | undefined {
+  const coordinator = deps.coordinator
+  const name = ws.data.sessionName
+  if (!coordinator || !name || !ws.data.sendCallback || !deps.sessions.isPrimarySender(name, ws.data.sendCallback)) return
+  const swarm = callerSwarm(deps, name)
+  if (coordinator.election.connection(swarm) === ws.data) return coordinator.election.holder(swarm).term
+}
+
+function coordinatorActivity(deps: Readonly<WsDeps>, ws: WsLike, term = coordinatorTerm(deps, ws)): void {
+  if (term !== undefined && term === coordinatorTerm(deps, ws) && ws.data.sessionName) {
+    deps.coordinator?.touch(callerSwarm(deps, ws.data.sessionName), ws.data)
+  }
 }
 
 export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
@@ -691,6 +814,9 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
   return {
     pong(ws: WsLike): void {
       ws.data.lastPongAt = clock()
+      try { deps.coordinator?.election.pong(ws.data, ws.data.lastPongAt) } catch {
+        process.stderr.write('swarm coordinator: could not update election on pong\n')
+      }
     },
     sweep(now = clock()): void {
       for (const [data, c] of connections) {
@@ -698,7 +824,7 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
           data.closeReason = 'keepalive_timeout'
           this.close(c.ws)
           c.ws.close?.()
-        } else if (now - c.ping >= PING_MS) {
+        } else if (now - c.ping >= (deps.coordinator?.election.registeredConnection(data) ? 5_000 : PING_MS)) {
           c.ping = now
           try {
             c.ws.ping?.()
@@ -710,6 +836,7 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
           }
         }
       }
+      deps.coordinator?.sweep()
     },
     open(ws: WsLike): void {
       ws.data.closeHandled = false
@@ -719,6 +846,13 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
     },
 
     message(ws: WsLike, raw: string | Buffer): void {
+      if (ws.data.masterFenced) return
+      ws.data.fenceMaster ??= () => {
+        ws.data.masterFenced = true
+        ws.data.closeReason = 'master_fenced'
+        this.close(ws)
+        ws.close?.()
+      }
       const text = typeof raw === 'string' ? raw : raw.toString()
 
       let parsed: PluginToRouterMessage
@@ -738,6 +872,10 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
       if (parsed.type === 'ping') { ws.send(JSON.stringify({ type: 'pong' })); return }
       if (parsed.type === 'pong') { ws.data.lastPongAt = clock(); return }
       try {
+        if (deps.coordinator?.election.registeredConnection(ws.data) && ws.data.sessionName) {
+          deps.coordinator.election.view(callerSwarm(deps, ws.data.sessionName), clock())
+          if (ws.data.masterFenced) return
+        }
         dispatchMessage(ws, parsed, deps)
       } catch (err) {
         const code = inboxError(err)
@@ -753,6 +891,9 @@ export function createWsHandlers(deps: Readonly<WsDeps>): WsHandlers {
       if (ws.data.closeHandled) return
       ws.data.closeHandled = true
       connections.delete(ws.data)
+      try { deps.coordinator?.election.disconnect(ws.data, clock()) } catch {
+        process.stderr.write('swarm coordinator: could not update election on disconnect\n')
+      }
       if (ws.data.sessionName || ws.data.nodeName) logLifecycle(deps, ws, 'deregister', ws.data.closeReason ?? 'socket_closed', { name: ws.data.sessionName ?? ws.data.nodeName })
       if (ws.data.gateway && ws.data.nodeName && deps.inboxes) {
         const hosts = gateways.get(deps.inboxes)
@@ -1154,6 +1295,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       const r = parsed.type === 'claim'
         ? deps.claims.claim(parsed.task, me, parsed.note, mySwarm)
         : deps.claims.release(parsed.task, me, parsed.to, mySwarm)
+      if (parsed.type === 'claim' && r && typeof r === 'object' && 'won' in r && r.won) coordinatorActivity(deps, ws)
       sendToolResult(ws, parsed.requestId, true, JSON.stringify(r))
       break
     }
@@ -1207,7 +1349,8 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         // structured leases and an echoed receipt instead.
         const bound = deps.conversations ? (deps.conversations.get(who) ?? null) : undefined
         const pullSwarm = deps.swarmConfig?.isConfigured() ? (deps.sessions.getSwarm(who) ?? DEFAULT_SWARM) : undefined
-        const entries = deps.inboxes?.legacy(who, bound, pullSwarm) ?? []
+        const allEntries = deps.inboxes?.legacy(who, bound, pullSwarm) ?? []
+        const entries = allEntries.filter(entry => entry.meta.routed !== 'master')
         const messages = entries.map(({ content, meta, at }) => ({ content, meta, at }))
         const withUnread = (parsed as { withUnread?: boolean }).withUnread === true
         const unread = withUnread ? (deps.unread?.take(who) ?? 0) : 0
@@ -1219,12 +1362,49 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
     case 'dispatch':
       handleDispatch(ws, parsed, deps)
       break
+    case 'masterAssign': {
+      const name = ws.data.sessionName
+      if (typeof parsed.requestId !== 'string') return
+      if (!deps.coordinator || sender || !name || !ws.data.sendCallback || !deps.sessions.isPrimarySender(name, ws.data.sendCallback)) {
+        sendToolResult(ws, parsed.requestId, false, 'stale_term')
+        return
+      }
+      const swarm = callerSwarm(deps, name)
+      const coordinator = deps.coordinator
+      coordinator.election.authorize(swarm, ws.data, parsed.term, (deps.now ?? Date.now)())
+      const post = coordinator.get(swarm, parsed.msgId)
+      if (!post) throw new Error('unknown_master_post')
+      if (!post.disposition) {
+        const owner = parsed.owner
+        if (typeof owner !== 'string' || knownSwarm(deps, owner) !== swarm ||
+            (owner !== name && post.topic && (!post.meta.chat_id || !channelSubscribers(deps, post.meta.chat_id).includes(owner)))) {
+          sendToolResult(ws, parsed.requestId, false, 'invalid_owner')
+          return
+        }
+        if (!admission(deps, owner, post.meta)) { sendToolResult(ws, parsed.requestId, false, 'unknown_target'); return }
+      }
+      const owner = coordinator.assign(swarm, parsed.msgId, parsed.owner, ws.data, parsed.term)
+      sendToolResult(ws, parsed.requestId, true, JSON.stringify({ owner, msgId: parsed.msgId }))
+      break
+    }
+    case 'masterDemote': {
+      const name = ws.data.sessionName
+      if (typeof parsed.requestId !== 'string') return
+      if (!deps.coordinator || sender || !name || !ws.data.sendCallback || !deps.sessions.isPrimarySender(name, ws.data.sendCallback) ||
+          !isCrossSwarm(deps, name)) {
+        sendToolResult(ws, parsed.requestId, false, 'forbidden')
+        return
+      }
+      sendToolResult(ws, parsed.requestId, true, demoteSwarmMaster(deps, parsed.swarm, parsed.alias))
+      break
+    }
     case 'busPost': {
       const requestId = typeof parsed.requestId === 'string' ? parsed.requestId : undefined
       if (!hasString(parsed, 'text')) {
         sendOperationError(ws, requestId, 'busPost requires text')
         return
       }
+      if (handleMasterAnswer(ws, parsed, deps, sender)) return
       const { files, errors } = decodeFiles((parsed as { files?: unknown }).files)
       for (const e of errors) sendError(ws, e)
       handleBusPost(ws, parsed.text, parsed.to, deps, files, parsed, sender)
@@ -1270,6 +1450,10 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         }
         const row = (name: string, swarm: string) => ({
           ...(deps.swarmConfig?.isConfigured() && { swarm }),
+          ...(deps.coordinator?.enabled(swarm) && deps.swarmConfig?.isConfigured() && (() => {
+            const current = deps.coordinator.election.holder(swarm)
+            return { master: current.master === name, term: current.term }
+          })()),
           costClass: deps.costs?.get(name) ?? 'standard',
           pending: deps.inboxes?.count(name) ?? 0,
           unread: deps.unread?.count(name) ?? 0,
@@ -1319,6 +1503,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         return
       }
       const swarm = normSwarm.swarm
+      if (deps.swarmConfig?.isPaused(swarm)) { sendError(ws, 'register rejected: swarm_paused'); return }
       const rawNormalized = parsed.name.trim()
       let normalized = rawNormalized
       if (parsed.generated === true && swarm !== DEFAULT_SWARM) {
@@ -1454,6 +1639,12 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         observeDirectChannel(deps, { name: ws.data.sessionName, kind: agent ?? (host ? normalized.split('@')[0] : undefined), host, swarm }, ws.data.sessionName !== normalized)
         deps.conversations?.set(ws.data.sessionName, conversationId)
         if (conversationId) deps.inboxes?.remember(ws.data.sessionName, conversationId)
+        if (parsed.role === 'master' && deps.swarmConfig?.isCandidate(ws.data.sessionName, swarm) &&
+            ws.data.sendCallback && deps.sessions.isPrimarySender(ws.data.sessionName, ws.data.sendCallback)) {
+          deps.coordinator?.election.register(swarm, ws.data.sessionName, ws.data, (deps.now ?? Date.now)())
+        } else {
+          deps.coordinator?.election.disconnect(ws.data, (deps.now ?? Date.now)())
+        }
         const cid = deps.conversations ? (deps.conversations.get(ws.data.sessionName) ?? null) : undefined
         if ((parsed as { mode?: string }).mode === 'pull') pullSessions.add(ws.data.sessionName)
         else {
@@ -1469,10 +1660,13 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         }
         sendRulesOnce(deps, ws.data.sessionName)
         deps.costs?.set(ws.data.sessionName, (parsed as { costClass?: unknown }).costClass)
+        if (parsed.role === 'master') deps.coordinator?.sweep()
+
       }
       break
     }
     case 'deregister':
+      deps.coordinator?.election.disconnect(ws.data, (deps.now ?? Date.now)())
       handleDeregister(ws, deps)
       break
     case 'rename': {
@@ -1712,6 +1906,7 @@ async function handleReply(ws: WsLike, text: string, replyTo: string | undefined
   if (restriction) { sendOperationError(ws, requestId, restriction); return }
   if (!canAccessDirectChannel(ws, deps, chatId, requestId, sender)) return
   const activeChat = !directChannelOwner(deps, chatId) && chatId === deps.chatId() && mySwarm === DEFAULT_SWARM
+  const activityTerm = coordinatorTerm(deps, ws)
   const sends: Promise<boolean>[] = []
   if (activeChat && deps.sessions.getActive() !== sessionName) {
     const count = deps.sessions.bufferReply(sessionName, text)
@@ -1728,6 +1923,7 @@ async function handleReply(ws: WsLike, text: string, replyTo: string | undefined
   }
   if (!requestId) return
   const sent = (await Promise.all(sends)).every(Boolean)
+  if (sent && activityTerm !== undefined) coordinatorActivity(deps, ws, activityTerm)
   sendToolResult(ws, requestId, sent, sent ? '{}' : 'discord_unavailable')
 }
 
@@ -2451,6 +2647,11 @@ async function handleChannelPost(ws: WsLike, msg: WsChannelPost, deps: Readonly<
     sendOperationError(ws, requestId, 'cross_swarm')
     return
   }
+  if (msg.answers !== undefined && swarmCheck.swarm !== callerSwarm(deps, caller)) {
+    sendOperationError(ws, requestId, 'cross_swarm')
+    return
+  }
+  if (handleMasterAnswer(ws, msg, deps, sender)) return
   postToChannel(ws, ch.id, ch.name, msg.text, msg.to, deps, files, requestId ? { requestId, publish_id: msg.publish_id } : undefined, sender, swarmCheck.swarm)
 }
 
@@ -2611,6 +2812,7 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   entries.forEach((entry, index) => logCommit(deps, targets[index]!, entry))
   // Prefer a Discord message reference when available, with bounded waiting
   // before delivery to agents. A mirror retry never replays agent transport.
+  const activityTerm = coordinatorTerm(deps, ws)
   const attemptKey = JSON.stringify([key, record ? now : 'uncommitted'])
   void tryPublishMirror(deps, mirror, text, files, attemptKey).then(({ messageId, copyId }) => {
     const copyFailed = !!copy && !copyId
@@ -2634,6 +2836,7 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
       })
     }
     if (!messageId && (toLabel === 'human' || (requestId && !targets.length))) { reply(false, 'discord_unavailable'); return }
+    if ((messageId || targets.length) && activityTerm !== undefined) coordinatorActivity(deps, ws, activityTerm)
     if (!messageId && targets.length) reply(true, JSON.stringify({ ...result, mirror: 'failed' }))
     else reply(true, JSON.stringify(copyFailed ? { ...result, copy: 'failed' } : result))
   }).catch(err => reply(false, inboxError(err)))
@@ -2742,6 +2945,10 @@ function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: st
   }
   const mySwarm = callerSwarm(deps, me)
   const configured = Boolean(deps.swarmConfig?.isConfigured())
+  if (deps.coordinator?.get(mySwarm, messageId)) {
+    sendToolResult(ws, requestId, false, 'use assign for a master-routed post')
+    return
+  }
   const saved = deps.humanMail?.get(messageId, configured ? mySwarm : undefined)
   if (!saved) {
     // Distinguish cross-swarm messageId when configured (§8).
@@ -2768,9 +2975,83 @@ function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: st
     message_id: messageId,
     routed: 'dispatch',
   }, deps)
+  coordinatorActivity(deps, ws)
   const note = `routed to ${targets.join(', ')}`
   if (saved.meta.chat_id) sendToDiscord(deps.client, saved.meta.chat_id, note)
   sendToolResult(ws, requestId, true, JSON.stringify({ delivered: targets, question_id: messageId }))
+}
+
+export function demoteSwarmMaster(deps: Readonly<WsDeps>, swarm: string, alias?: string): string {
+  const coordinator = deps.coordinator
+  const config = deps.swarmConfig
+  if (!coordinator || !config?.isConfigured() || (swarm !== DEFAULT_SWARM && !config.hasSwarm(swarm))) {
+    throw new Error('unknown_swarm')
+  }
+  const current = coordinator.election.holder(swarm)
+  const target = alias ? config.canonicalProtectedAlias(alias) ?? alias : current.master
+  if (!target || current.master !== target) return 'No matching incumbent.'
+  coordinator.election.demote(swarm, target, (deps.now ?? Date.now)())
+  coordinator.sweep()
+  const next = coordinator.election.holder(swarm)
+  return `Master for ${swarm}: ${next.master ?? 'vacant'} (term ${next.term}).`
+}
+
+function handleMasterAnswer(ws: WsLike, msg: { answers?: string; to?: string; swarm?: string; term?: number;
+  requestId?: string; text: string; files?: unknown }, deps: Readonly<WsDeps>, sender?: Target): boolean {
+  if (msg.answers === undefined) return false
+  const author = ws.data.sessionName
+  if (!deps.coordinator || sender || !author || !ws.data.sendCallback || !deps.sessions.isPrimarySender(author, ws.data.sendCallback)) {
+    sendOperationError(ws, msg.requestId, 'stale_term')
+    return true
+  }
+  const swarm = callerSwarm(deps, author)
+  if (msg.to !== 'human' || typeof msg.answers !== 'string' || typeof msg.term !== 'number' ||
+      (msg.swarm !== undefined && msg.swarm !== swarm)) {
+    sendOperationError(ws, msg.requestId, 'answer requires to=human, a message ID and the current term in this swarm')
+    return true
+  }
+  const decoded = decodeFiles(msg.files)
+  if (decoded.errors.length) { sendOperationError(ws, msg.requestId, decoded.errors.join(', ')); return true }
+  deps.coordinator.answer(swarm, msg.answers, author, msg.text, ws.data, msg.term, decoded.files.map(file => ({
+    name: file.name, data: file.attachment.toString('base64'),
+  })))
+  if (msg.requestId) sendToolResult(ws, msg.requestId, true, JSON.stringify({ disposition: 'answered', message_id: msg.answers }))
+  return true
+}
+
+/** Process operator overrides only as replies in the original post's channel. */
+export function releaseQueuedMasterPost(content: string, meta: ChannelMeta, deps: Readonly<WsDeps>, swarm: string,
+  audienceNames?: readonly string[]): boolean {
+  if (!deps.coordinator || !meta.in_reply_to || !meta.chat_id) return false
+  const post = deps.coordinator.get(swarm, meta.in_reply_to)
+  if (!post || post.meta.chat_id !== meta.chat_id) return false
+  const fallback = /^!fallback\s*$/i.test(content)
+  const mention = /^@([\w.@:/-]+)(?:\s|$)/.exec(content)
+  if (!fallback && (!mention || /^all(?::(?:synthesis|independent))?$/i.test(mention[1]!))) return false
+  if (post.disposition) {
+    deps.onRouteNote?.('This post has already been disposed.')
+    return true
+  }
+  if (post.offered && !post.held && !fallback) return false
+  const members = swarmMembers(deps, swarm)
+  const pool = audienceNames ? members.filter(name => audienceNames.includes(name)) : members
+  let recipients: string[]
+  if (fallback) {
+    recipients = interactiveNames(deps, deps.sessions, pool)
+  } else if (mention && members.includes(mention[1]!)) {
+    recipients = [mention[1]!]
+  } else {
+    deps.onRoutingError?.('unknown_target')
+    return true
+  }
+  if (!recipients.length || recipients.some(name => !admission(deps, name, post.meta))) {
+    deps.onRoutingError?.('No addressable recipient is available.')
+    return true
+  }
+  if (deps.swarmConfig?.isPaused(swarm)) throw new Error('swarm_paused')
+  deps.coordinator.release(post, recipients)
+  deps.onRouteNote?.(`Released original post to ${recipients.join(', ')}.`)
+  return true
 }
 
 /**
@@ -2842,6 +3123,16 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
       deps?.onRoutingError?.(resolved.error)
       return []
     }
+  }
+  if (configured && deps?.coordinator?.enabled(effectiveSwarm) && meta.message_id && meta.chat_id) {
+    const master = deps.coordinator.accept(effectiveSwarm, meta.message_id, content, { ...meta, ...replyMeta }, audienceNames !== undefined)
+    if (master) {
+      deps.unread?.bump(pool.filter(name => name !== master))
+      deps.onRouteNote?.(`routed to ${master}`)
+      return [master]
+    }
+    deps.onRouteNote?.('queued_for_master')
+    return []
   }
   const one = oneHumanTarget(deps, meta, members, effectiveSwarm)
   if (one) {
