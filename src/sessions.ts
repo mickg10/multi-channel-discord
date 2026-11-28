@@ -24,6 +24,7 @@ interface SessionSlot {
   readonly identified: boolean
   agent?: string
   wakePane?: string
+  tmuxSocket?: string
   readonly conversationId?: string
   readonly lastPongAt?: () => number | undefined
   readonly connectedAt: number
@@ -37,6 +38,7 @@ export interface SessionIdentity {
   readonly lastPongAt?: () => number | undefined
   readonly agent?: string
   readonly wakePane?: string
+  readonly tmuxSocket?: string
   readonly conversationId?: string
   readonly host?: string
   readonly swarm?: string
@@ -83,8 +85,9 @@ export class SessionManager {
           slot.extraSends.push(send)
           if (identity?.ws) slot.sockets.add(identity.ws)
           if (identity?.wakePane !== undefined) slot.wakePane = identity.wakePane
+          if (identity?.tmuxSocket !== undefined) slot.tmuxSocket = identity.tmuxSocket
           if (identity?.agent !== undefined) slot.agent = identity.agent
-          this.leases?.touch(existingName, instanceId, host, slot.wakePane, slot.agent)
+          this.leases?.touch(existingName, instanceId, host, slot.wakePane, slot.agent, slot.tmuxSocket)
           return existingName
         }
       }
@@ -103,6 +106,7 @@ export class SessionManager {
       identified: !!instanceId,
       agent: identity?.agent,
       wakePane: identity?.wakePane,
+      tmuxSocket: identity?.tmuxSocket,
       conversationId: identity?.conversationId,
       lastPongAt: identity?.lastPongAt,
       connectedAt: Date.now(),
@@ -111,7 +115,7 @@ export class SessionManager {
       extraSends: [],
       sockets,
     })
-    if (instanceId) this.leases?.touch(actualName, instanceId, host, identity?.wakePane, identity?.agent)
+    if (instanceId) this.leases?.touch(actualName, instanceId, host, identity?.wakePane, identity?.agent, identity?.tmuxSocket)
     return actualName
   }
 
@@ -150,7 +154,7 @@ export class SessionManager {
     reclaim?: LeaseReclaimContext,
   ): boolean {
     const effectiveReclaim = reclaim?.allowPaneReclaim &&
-      this.paneOccupiedByLiveUnrelated(host, reclaim.wakePane, reclaim.agent, claimant, ignoreLiveName)
+      this.paneOccupiedByLiveUnrelated(host, reclaim.tmuxSocket, reclaim.wakePane, reclaim.agent, claimant, ignoreLiveName)
       ? undefined
       : reclaim
     return (name !== ignoreLiveName && this.sessions.has(name)) ||
@@ -169,7 +173,7 @@ export class SessionManager {
     this.buffers.delete(name)
     // The lease outlives the connection: a client that is coming back (or a router that is
     // restarting) finds its name held, until the lease expires.
-    if (slot.identified) this.leases?.touch(name, slot.instanceId, slot.host, slot.wakePane, slot.agent)
+    if (slot.identified) this.leases?.touch(name, slot.instanceId, slot.host, slot.wakePane, slot.agent, slot.tmuxSocket)
     if (this.active === name) {
       this.active = null
     }
@@ -282,7 +286,7 @@ export class SessionManager {
     this.sessions.set(actualName, moved)
     for (const sock of moved.sockets) sock.data.sessionName = actualName
     // the lease follows the session, and leaves the old name with it
-    if (moved.identified) this.leases?.touch(actualName, moved.instanceId, moved.host, moved.wakePane, moved.agent)
+    if (moved.identified) this.leases?.touch(actualName, moved.instanceId, moved.host, moved.wakePane, moved.agent, moved.tmuxSocket)
 
     const buf = this.buffers.get(oldName)
     if (buf) {
@@ -418,7 +422,7 @@ export class SessionManager {
   /** Mark every connected instance as seen, so that its lease lasts as long as it stays connected. */
   refreshLeases(): void {
     this.leases?.touchAll(
-      [...this.sessions].flatMap(([name, slot]) => slot.identified ? [[name, slot.instanceId, slot.host, slot.wakePane, slot.agent] as const] : []),
+      [...this.sessions].flatMap(([name, slot]) => slot.identified ? [[name, slot.instanceId, slot.host, slot.wakePane, slot.agent, slot.tmuxSocket] as const] : []),
     )
   }
 
@@ -433,20 +437,21 @@ export class SessionManager {
     return !!pa && pa === pb
   }
 
-  /** True when another live session on the same `(host, wakePane, agent)` holds an unrelated `instanceId`.
+  /** True when another live session on the same `(host, tmuxSocket, wakePane, agent)` holds an unrelated `instanceId`.
    *  Excludes `opencode` `${parent}-*` sibling children sharing one server process. */
   private paneOccupiedByLiveUnrelated(
     host: string | undefined,
+    tmuxSocket: string | undefined,
     wakePane: string | undefined,
     agent: string | undefined,
     claimant: string | undefined,
     ignoreLiveName?: string,
   ): boolean {
-    if (!host || !wakePane || !agent) return false
+    if (!host || !tmuxSocket || !wakePane || !agent) return false
     const normAgent = agent.toLowerCase()
     for (const [liveName, slot] of this.sessions) {
       if (liveName === ignoreLiveName) continue
-      if (slot.host !== host || slot.wakePane !== wakePane || slot.agent?.toLowerCase() !== normAgent) continue
+      if (slot.host !== host || slot.tmuxSocket !== tmuxSocket || slot.wakePane !== wakePane || slot.agent?.toLowerCase() !== normAgent) continue
       if (claimant && slot.identified && slot.instanceId === claimant) continue
       if (this.isOpencodeSibling(normAgent, slot.instanceId, claimant)) continue
       return true
@@ -464,7 +469,7 @@ export class SessionManager {
     reclaim?: LeaseReclaimContext,
   ): string {
     const effectiveReclaim = reclaim?.allowPaneReclaim &&
-      this.paneOccupiedByLiveUnrelated(host, reclaim.wakePane, reclaim.agent, claimant, previous)
+      this.paneOccupiedByLiveUnrelated(host, reclaim.tmuxSocket, reclaim.wakePane, reclaim.agent, claimant, previous)
       ? undefined
       : reclaim
     const inUse = (candidate: string) =>

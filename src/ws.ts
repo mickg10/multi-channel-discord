@@ -21,7 +21,7 @@ import { lifecycleLine, type LifecycleFields } from './lifecycle.js'
 
 import type { WsMcpOp, PluginToRouterMessage, WsRegistered, WsRenamed, WsError, WsToolResult, WsPermissionVerdict, WsAskUser, WsRegisterSkills, ChannelMeta } from './types.js'
 import type { SessionManager, ProjectHistory } from './sessions.js'
-import { WAKE_PANE_ID_RE, type LeaseReclaimContext } from './name-leases.js'
+import { WAKE_PANE_ID_RE, WAKE_SOCKET_RE, type LeaseReclaimContext } from './name-leases.js'
 import type { ChannelOwner, Subscriptions } from './subscriptions.js'
 import type { NodeRegistry, Claims } from './nodes.js'
 import { agentChannelTopic, type AgentChannelOps, type AgentChannelRegistration, type AgentChannels } from './agent-channels.js'
@@ -1674,6 +1674,8 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         ? parsed.agent.toLowerCase() : undefined
       const wakePane = typeof parsed.wakePane === 'string' && WAKE_PANE_ID_RE.test(parsed.wakePane.trim())
         ? parsed.wakePane.trim() : undefined
+      const tmuxSocket = typeof parsed.tmuxSocket === 'string' && WAKE_SOCKET_RE.test(parsed.tmuxSocket.trim())
+        ? parsed.tmuxSocket.trim() : undefined
       const conversationId = typeof parsed.conversationId === 'string' ? parsed.conversationId : ''
       const existingByInstance = parsed.instanceId ? deps.sessions.findByInstance(parsed.instanceId, host) : undefined
       const sameInstanceSwarmMove = !!existingByInstance && existingByInstance.swarm !== swarm
@@ -1681,7 +1683,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       const incumbent = sameInstanceSwarmMove && existingByInstance.name === normalized ? undefined : rawIncumbent
       const strictLeases = Boolean(deps.swarmConfig?.isConfigured())
       const leaseReclaim: LeaseReclaimContext | undefined = strictLeases
-        ? { allowPaneReclaim: true, wakePane, agent }
+        ? { allowPaneReclaim: true, wakePane, tmuxSocket, agent }
         : undefined
       const unidentifiedStrict = strictLeases && !parsed.instanceId
       if (incumbent && parsed.reclaimOnly === true) { logLifecycle(deps, ws, 'takeover_refused', 'name_occupied', { name: normalized, instanceId: parsed.instanceId, host, agent }); sendError(ws, 'name_occupied'); return }
@@ -1762,7 +1764,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         (sameInstanceSwarmMove || (!!holder && prevJournalHolder === holder))
 
       handleRegister(ws, normalized, parsed.projectPath, parsed.instanceId, deps, {
-        agent, wakePane, conversationId, host, swarm, requestedSwarm: rawSwarm, ws,
+        agent, wakePane, tmuxSocket, conversationId, host, swarm, requestedSwarm: rawSwarm, ws,
       }, exact, reserved, parsed.role, movingSameName ? prevJournalSwarm : undefined, strictLeases, leaseReclaim)
 
       if (siblingSockets.length > 0) {
@@ -1908,7 +1910,7 @@ function handleRegister(
   projectPath: string,
   instanceId: string | undefined,
   deps: Readonly<WsDeps>,
-  identity: { agent?: string; wakePane?: string; conversationId?: string; host?: string; swarm: string; requestedSwarm?: string; ws: WsLike },
+  identity: { agent?: string; wakePane?: string; tmuxSocket?: string; conversationId?: string; host?: string; swarm: string; requestedSwarm?: string; ws: WsLike },
   exact = false,
   reserved?: (name: string) => boolean,
   role?: string,
