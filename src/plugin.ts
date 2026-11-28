@@ -17,6 +17,7 @@ import { readNamingContext, findClaudeSession, readClaudeSession, sessionAlias }
 import { ensureRouter } from './ensure-router.js'
 import { computeBackoff, connectionClosed } from './reconnect.js'
 import { discoverSkills } from './skills.js'
+import { projectIdentityFor, usesProjectIdentity } from './project-identity.js'
 import { getStateDir, loadEnvFile } from './access.js'
 import { hostname } from 'node:os'
 import { createHash } from 'node:crypto'
@@ -153,10 +154,11 @@ export interface ConnectToRouterOptions {
   readonly conversationId?: string
 }
 
-function clientInstanceId(agentKind = process.env.DISCORD_AGENT || 'claude'): string {
+function clientInstanceId(agentKind = process.env.DISCORD_AGENT || 'claude', explicit?: { pinned?: string }): string {
   const parent = process.env.DISCORD_PARENT_PID || String(process.ppid)
   const supervisor = process.env.DISCORD_SUPERVISOR_PID || (process.env.DISCORD_PARENT_PID ? process.ppid : process.pid)
-  return process.env.DISCORD_INSTANCE_ID || (agentKind === 'claude' ? parent : `${parent}-${supervisor}`)
+  const pinned = explicit ? explicit.pinned : process.env.DISCORD_INSTANCE_ID
+  return pinned || (agentKind === 'claude' ? parent : `${parent}-${supervisor}`)
 }
 
 export function buildRegisterFrame(opts: {
@@ -711,9 +713,10 @@ export async function startPlugin(): Promise<void> {
   // Claude tells us its project directory and keeps a session file; guessing from the process
   // tree fails under the supervisor (the runner's cwd is the plugin cache).
   const claude = agent === 'claude' ? findClaudeSession(String(process.ppid)) : undefined
+  const workspace = usesProjectIdentity(agent) ? resolveOpencodeWorkspaceDir() : undefined
   const cwd =
     (agent === 'claude' && (process.env.CLAUDE_PROJECT_DIR || claude?.cwd)) ||
-    (agent === 'opencode' && resolveOpencodeWorkspaceDir(process.env, process.cwd())) ||
+    workspace ||
     await getProjectDir()
   process.stderr.write(`discord plugin: project="${cwd}"\n`)
   const wsPort = parseInt(process.env.DISCORD_WS_PORT ?? '8789', 10)
@@ -727,21 +730,32 @@ export async function startPlugin(): Promise<void> {
   const claudeAlias = (): string | undefined => claude && sessionAlias(readClaudeSession(claude.pid))
   const alias = claudeAlias()
   const generatedName = (suffix: string) => `${agent}@${hostLabel}:${suffix.replace(/[^-\w./:]/g, '-')}`.slice(0, BUS_ALIAS_MAX)
-  const instanceId = clientInstanceId(agent)
-  const configuredName = !inChatGPT ? process.env.DISCORD_SESSION_NAME : undefined
+  const stateDir = getStateDir()
+  const projectIdentity = workspace ? projectIdentityFor(agent, workspace, stateDir) : undefined
+  const projectRestored = projectIdentity?.source === 'saved'
+  const projectScoped = projectIdentity !== undefined && projectIdentity.source !== 'default'
+  const pinned = projectIdentity ? projectIdentity.identity.instanceId : process.env.DISCORD_INSTANCE_ID
+  const instanceId = clientInstanceId(agent, { pinned })
+  const configuredName = inChatGPT ? undefined : projectIdentity ? projectIdentity.identity.name : process.env.DISCORD_SESSION_NAME
+  const configuredWakePane = inChatGPT ? undefined : projectIdentity ? projectIdentity.identity.wakePane : process.env.DISCORD_WAKE_PANE
   delete process.env.DISCORD_SESSION_NAME
   delete process.env.DISCORD_INSTANCE_ID
-  const stateDir = getStateDir()
+  if (projectRestored) process.stderr.write('discord plugin: restored saved project identity\n')
+  let projectRenamed: string | undefined
+  const scopedExplicit = { get name() { return projectRenamed }, restore() {} }
   const explicitCache = new Map<string, BusAlias>()
   const assignedCache = new Map<string, BusAlias>()
-  const explicitAliasFor = (swarm: string): BusAlias => {
+  const legacyExplicitAliasFor = (swarm: string): BusAlias => {
     const key = aliasKeyForSwarm(swarm, instanceId)
     let store = explicitCache.get(key)
     if (!store) { store = new BusAlias(stateDir, key); explicitCache.set(key, store) }
     return store
   }
+  const explicitAliasFor = (swarm: string): Pick<BusAlias, 'name' | 'restore'> =>
+    projectScoped || projectRenamed ? scopedExplicit : legacyExplicitAliasFor(swarm)
   const assignedAliasFor = (swarm: string): BusAlias => {
-    const key = aliasKeyForSwarm(swarm, instanceId)
+    const scopedInstance = projectScoped ? JSON.stringify([projectIdentity.key, instanceId]) : instanceId
+    const key = aliasKeyForSwarm(swarm, scopedInstance)
     let store = assignedCache.get(key)
     if (!store) { store = new BusAlias(stateDir, key, 'assigned-aliases'); assignedCache.set(key, store) }
     return store
@@ -758,7 +772,6 @@ export async function startPlugin(): Promise<void> {
   // Always discover own pane via ancestor walk (whatever DISCORD_WAKE is); with config, never read TMUX_PANE (§5).
   const wakeMode = inChatGPT ? undefined : process.env.DISCORD_WAKE // 'tmux' to enable
   const tmuxBin = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'].find(p => { try { return existsSync(p) } catch { return false } }) ?? 'tmux'
-  const configuredWakePane = !inChatGPT ? process.env.DISCORD_WAKE_PANE : undefined
   let ownPane: TmuxPaneInfo | undefined
   let wakePane: string | undefined
   pruneOldSwarmStates(stateDir)
@@ -1115,6 +1128,11 @@ export async function startPlugin(): Promise<void> {
       }
     }
     pendingSavedAliasSync = false
+    if (projectIdentity?.source === 'project-env' || projectRenamed) {
+      try { saveProjectIdentity(info.registeredName) } catch {
+        process.stderr.write('discord plugin: could not save the project identity\n')
+      }
+    }
     if (activeExplicit.name && configuredName && activeExplicit.name !== configuredName) {
       process.stderr.write(`discord plugin: using saved bus alias "${info.registeredName}" (overrides DISCORD_SESSION_NAME)\n`)
     }
@@ -1136,6 +1154,14 @@ export async function startPlugin(): Promise<void> {
       forget(activeAssigned)
     }
     void refreshWakePane()
+  }
+
+  function saveProjectIdentity(name: string): void {
+    projectIdentity?.save({
+      name,
+      wakePane: configuredWakePane ?? wakePane,
+      instanceId: pinned,
+    })
   }
 
   async function reRegisterInPlace(newSwarm: string): Promise<void> {
@@ -1175,7 +1201,7 @@ export async function startPlugin(): Promise<void> {
     const cost = costClass === 'cheap' || costClass === 'standard' || costClass === 'premium' ? costClass : undefined
     const conversationId = process.env.DISCORD_CONVERSATION_ID || claude?.sessionId
     const assigned = !activeExplicit.name && !!activeAssigned.name
-    const takeover = activeExplicit.name ? false : assigned ? false : configuredName ? true : undefined
+    const takeover = activeExplicit.name || assigned || projectRestored ? false : configuredName ? true : undefined
     clearReRegisterTimer()
     reRegisterTimer = setTimeout(() => {
       reRegisterTimer = null
@@ -1245,7 +1271,9 @@ export async function startPlugin(): Promise<void> {
         swarm: lastRawSwarm,
         generated: isGenerated,
         role,
-        ...((retired || activeExplicit.name) ? { takeover: false, reclaimOnly: retired } : assigned ? { takeover: false } : configuredName && { takeover: true }),
+        ...((retired || activeExplicit.name) ? { takeover: false, reclaimOnly: retired } :
+          projectRestored ? { takeover: false, reclaimOnly: !pinned } :
+          assigned ? { takeover: false } : configuredName && { takeover: true }),
         onRenamed: name => { currentName = name },
         onMessage,
         pendingRequests,
@@ -1687,7 +1715,14 @@ export async function startPlugin(): Promise<void> {
             const name = await sendToolRequest({ type: 'rename', name: args.name })
             if (aliasTimer) { clearInterval(aliasTimer); aliasTimer = null }
             forget(assignedAliasFor(currentSwarm))   // an explicit name replaces whatever the router had assigned
-            try { explicitAliasFor(currentSwarm).save(name) } catch {
+            try {
+              if (projectIdentity) {
+                projectRenamed = name
+                saveProjectIdentity(name)
+              } else {
+                legacyExplicitAliasFor(currentSwarm).save(name)
+              }
+            } catch {
               throw new Error(`Renamed to "${name}", but could not save it for a restart`)
             }
             return { content: [{ type: 'text', text: name }] }
