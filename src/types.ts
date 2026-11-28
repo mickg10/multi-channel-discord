@@ -134,6 +134,8 @@ export interface WsPermissionRequest {
 /** Post to the shared agent bus channel and fan out to other sessions. */
 export interface WsBusPost {
   readonly type: 'busPost'
+  readonly answers?: string
+  readonly term?: number
   readonly requestId?: string
   readonly publish_id?: string
   readonly text: string
@@ -161,6 +163,8 @@ export interface WsListSessions {
 /** Post to a specific Discord channel (id or name); delivered to its subscribers. */
 export interface WsChannelPost {
   readonly type: 'channelPost'
+  readonly answers?: string
+  readonly term?: number
   readonly requestId?: string
   readonly publish_id?: string
   readonly files?: WsReply['files']
@@ -245,6 +249,8 @@ export type PluginToRouterMessage =
   | WsChannelPost
   | WsChannelOp
   | WsBusPost
+  | { type: 'masterAssign'; requestId: string; msgId: string; owner: string; term: number }
+  | { type: 'masterDemote'; requestId: string; swarm: string; alias?: string }
   | WsDispatch
   | WsListSessions
   | WsRegister

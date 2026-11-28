@@ -38,6 +38,7 @@ export interface SwarmConfigData {
   readonly crossSwarm: ReadonlySet<string>
   readonly defaultSessions: ReadonlySet<string>
   readonly retired: ReadonlySet<string>
+  readonly paused: ReadonlySet<string>
   /** Exact alias -> candidate swarm ('default' or swarm id). */
   readonly candidateToSwarm: ReadonlyMap<string, string>
   /** Lowercased protected alias (candidate or crossSwarm) -> configured canonical casing. */
@@ -64,6 +65,7 @@ function emptyData(configured: boolean): SwarmConfigData {
     crossSwarm: new Set(),
     defaultSessions: new Set(['agents']),
     retired: new Set(),
+    paused: new Set(),
     candidateToSwarm: new Map(),
     canonicalProtected: new Map(),
   }
@@ -141,6 +143,15 @@ export function parseSwarmConfig(raw: unknown): SwarmConfigData {
     }
   }
 
+  const paused = new Set<string>()
+  if (raw.paused !== undefined) {
+    if (!Array.isArray(raw.paused)) throw new Error('paused must be an array')
+    for (const id of raw.paused) {
+      if (typeof id !== 'string' || (id !== DEFAULT_SWARM && !swarms.has(id))) throw new Error('invalid paused swarm')
+      paused.add(id)
+    }
+  }
+
   // crossSwarm section
   const crossSwarm = new Set<string>()
   if (raw.crossSwarm !== undefined) {
@@ -178,6 +189,7 @@ export function parseSwarmConfig(raw: unknown): SwarmConfigData {
     crossSwarm,
     defaultSessions,
     retired,
+    paused,
     candidateToSwarm,
     canonicalProtected,
   }
@@ -200,7 +212,7 @@ function diffConfigs(prev: SwarmConfigData, next: SwarmConfigData): SwarmConfigD
 
 function sameSnapshot(a: SwarmConfigData, b: SwarmConfigData): boolean {
   if (a.configured !== b.configured) return false
-  if (a.swarms.size !== b.swarms.size || a.retired.size !== b.retired.size ||
+  if (a.swarms.size !== b.swarms.size || a.retired.size !== b.retired.size || a.paused.size !== b.paused.size ||
       a.crossSwarm.size !== b.crossSwarm.size || a.defaultSessions.size !== b.defaultSessions.size ||
       a.candidateToSwarm.size !== b.candidateToSwarm.size) return false
   for (const id of a.swarms.keys()) {
@@ -215,6 +227,7 @@ function sameSnapshot(a: SwarmConfigData, b: SwarmConfigData): boolean {
   for (let i = 0; i < a.defaultCandidates.length; i++) {
     if (a.defaultCandidates[i]!.alias !== b.defaultCandidates[i]!.alias || a.defaultCandidates[i]!.priority !== b.defaultCandidates[i]!.priority) return false
   }
+  for (const x of a.paused) if (!b.paused.has(x)) return false
   for (const x of a.retired) if (!b.retired.has(x)) return false
   for (const x of a.crossSwarm) if (!b.crossSwarm.has(x)) return false
   for (const x of a.defaultSessions) if (!b.defaultSessions.has(x)) return false
@@ -336,6 +349,8 @@ export class SwarmConfig {
   hasSwarm(id: string): boolean {
     return this.data.swarms.has(id)
   }
+
+  isPaused(id: string): boolean { return this.data.paused.has(id) }
 
   isRetired(id: string): boolean {
     return this.data.retired.has(id)

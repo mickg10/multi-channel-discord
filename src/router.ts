@@ -11,7 +11,7 @@ import { loadEnvFile, gate, checkApprovals, loadAccess, getStateDir } from './ac
 import { createDiscordClient, safeAttName, TypingManager } from './discord.js'
 import { SessionManager, ProjectHistory } from './sessions.js'
 import { NameLeases } from './name-leases.js'
-import { createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
+import { createSwarmCoordinator, demoteSwarmMaster, releaseQueuedMasterPost, createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
 import { SwarmConfig } from './swarm-config.js'
 import { SwarmJournal } from './swarm-journal.js'
 import { SwarmChannels, type ChannelClientLike, type GuildLike } from './swarm-channels.js'
@@ -277,7 +277,12 @@ const channelOps: ChannelOps = {
 }
 const agentChannelOps = swarmChannels.createAgentChannelOps(getGuildLike)
 
+let coordinator: ReturnType<typeof createSwarmCoordinator> | undefined
 const wsHandlers = createWsHandlers(wsDepsRef = {
+  get coordinator() {
+    if (!swarmConfig.isConfigured()) return undefined
+    return coordinator ??= createSwarmCoordinator(STATE_DIR, () => wsDepsRef)
+  },
   sessions,
   history,
   client,
@@ -346,7 +351,7 @@ function toBunWsLike(ws: BunServerWebSocket): WsLike {
   }
 }
 
-const keepaliveTimer = setInterval(() => wsHandlers.sweep(), 5000)
+const keepaliveTimer = setInterval(() => wsHandlers.sweep(), 1000)
 keepaliveTimer.unref()
 
 const wsServer = Bun.serve<WsData>({
@@ -440,6 +445,37 @@ async function handleBusInbound(msg: Message): Promise<void> {
   // A Discord reply to an agent's post goes to that agent only ("**[name → ...]**" prefix).
   const chCls = swarmConfig.isConfigured() ? swarmChannels.classifyChannel(msg.channelId) : null
   const chSwarm = chCls && chCls.kind === 'swarm' ? chCls.swarm : 'default'
+  if (swarmConfig.isConfigured() && !directChannelOwner(wsDepsRef, msg.channelId)) {
+    const control = /^\s*\/?demote(?:\s+([^\s]+))?(?:\s+([^\s]+))?\s*$/i.exec(content)
+    if (control && (msg.author.id === (process.env.DISCORD_OPERATOR_ID ?? (acc.allowFrom.length === 1 ? acc.allowFrom[0] : undefined)))) {
+      const explicitSwarm = control[1] === chSwarm
+      if (control[2] && !explicitSwarm) { await msg.reply('cross_swarm').catch(() => {}); return }
+      try {
+        await msg.reply(demoteSwarmMaster(wsDepsRef, chSwarm, explicitSwarm ? control[2] : control[1]))
+      } catch (err) { await msg.reply(inboxError(err)).catch(() => {}) }
+      return
+    }
+    if (msg.reference?.messageId) {
+      const core = swarmChannels.isSwarmCoreChannel(msg.channelId)
+      const general = msg.channelId === BUS_CHANNEL || msg.channelId === HUMAN_CHANNEL || !!core
+      try {
+        let parent = msg.reference.messageId
+        if (!wsDepsRef.coordinator?.get(chSwarm, parent) && /^(?:!fallback\s*$|@)/i.test(content)) {
+          const ref = await msg.channel.messages.fetch(parent).catch(() => undefined)
+          if (ref?.author.id === client.user?.id && ref?.content.startsWith('⏸ Queued: no live master for ')) {
+            parent = ref.reference?.messageId ?? parent
+          }
+        }
+        routeNote = undefined
+        routeError = undefined
+        if (releaseQueuedMasterPost(content, { ...fullMeta, in_reply_to: parent },
+          wsDepsRef, chSwarm, general ? undefined : channelSubscribers(wsDepsRef, msg.channelId))) {
+          await msg.reply(routeError ?? routeNote ?? 'Post handled.').catch(() => {})
+          return
+        }
+      } catch (err) { await msg.reply(inboxError(err)).catch(() => {}); return }
+    }
+  }
   let delivered: string[] = []
   let boundMiss: string | undefined
   if (msg.reference?.messageId && !directChannelOwner(wsDepsRef, msg.channelId)) {
@@ -484,6 +520,7 @@ async function handleBusInbound(msg: Message): Promise<void> {
   }
   process.stderr.write(`discord: bus message from ${msg.author.username} -> ${delivered.join(',') || '(no sessions)'}\n`)
   if (delivered.length === 0) {
+    if (routeNote === 'queued_for_master') return
     const hint = routeError ?? routeNote ?? 'not routed: no agent sessions are connected.'
     await msg.reply(hint).catch(() => {})
   } else {
@@ -662,6 +699,8 @@ const leaseInterval = setInterval(() => sessions.refreshLeases(), 60_000)
 // Poll swarms-config.json every 5 s on mtime+size (§1, §10.4, §10.5)
 const stopSwarmWatch = swarmConfig.startWatching(diff => {
   applySwarmConfigReload(wsDepsRef, diff)
+  if (!swarmConfig.isConfigured()) coordinator = undefined
+  wsDepsRef.coordinator?.sweep()
   if (isBusOrSwarmActive() && client.isReady()) {
     void swarmChannels.onConfigReload(getGuildLike, diff).catch((e: unknown) => {
       process.stderr.write(`discord: swarm channel reload failed: ${e instanceof Error ? e.message : String(e)}\n`)
