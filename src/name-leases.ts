@@ -25,8 +25,17 @@ export const NAME_LEASE_MS = 10 * 60_000
 export interface NameLease {
   readonly instanceId: string
   readonly host?: string
+  readonly wakePane?: string
+  readonly agent?: string
   /** Epoch milliseconds of the last time the router saw the holder connected. */
   readonly lastSeen: number
+}
+
+export interface LeaseReclaimContext {
+  /** Only enabled when multi-swarm config is active; no-config behaviour is unchanged. */
+  readonly allowPaneReclaim?: boolean
+  readonly wakePane?: string
+  readonly agent?: string
 }
 
 type LeaseFile = Record<string, NameLease>
@@ -47,9 +56,15 @@ export class NameLeases {
         if (isBusAlias(name) && lease && typeof lease.instanceId === 'string' &&
             typeof lease.lastSeen === 'number') {
           const host = typeof lease.host === 'string' && lease.host.length > 0 ? lease.host : undefined
-          this.leases.set(name, host !== undefined
-            ? { instanceId: lease.instanceId, host, lastSeen: lease.lastSeen }
-            : { instanceId: lease.instanceId, lastSeen: lease.lastSeen })
+          const wakePane = typeof lease.wakePane === 'string' && lease.wakePane.length > 0 ? lease.wakePane : undefined
+          const agent = typeof lease.agent === 'string' && lease.agent.length > 0 ? lease.agent.toLowerCase() : undefined
+          this.leases.set(name, {
+            instanceId: lease.instanceId,
+            ...(host !== undefined && { host }),
+            ...(wakePane !== undefined && { wakePane }),
+            ...(agent !== undefined && { agent }),
+            lastSeen: lease.lastSeen,
+          })
         }
       }
     } catch {}
@@ -61,16 +76,16 @@ export class NameLeases {
   }
 
   /** `instanceId` (optionally scoped by `host`) holds `name` from now on. An instance holds one name, so its other leases end. */
-  touch(name: string, instanceId: string, host?: string): void {
-    this.hold(name, instanceId, host)
+  touch(name: string, instanceId: string, host?: string, wakePane?: string, agent?: string): void {
+    this.hold(name, instanceId, host, wakePane, agent)
     this.save()
   }
 
   /** Several holders seen at once (the periodic refresh); the file is written once. */
-  touchAll(holders: Iterable<readonly [name: string, instanceId: string, host?: string]>): void {
+  touchAll(holders: Iterable<readonly [name: string, instanceId: string, host?: string, wakePane?: string, agent?: string]>): void {
     let any = false
-    for (const [name, instanceId, host] of holders) {
-      this.hold(name, instanceId, host)
+    for (const [name, instanceId, host, wakePane, agent] of holders) {
+      this.hold(name, instanceId, host, wakePane, agent)
       any = true
     }
     if (any) this.save()
@@ -78,12 +93,22 @@ export class NameLeases {
 
   /** Whether `name` is leased to an instance other than `(host, instanceId)` that was seen within the lease time.
    *  A pre-PR1 row without `host` matches any host (§10.3).
-   *  When `strictUnidentified` is true (swarm config active), callers without `instanceId` cannot steal a leased name. */
-  heldByAnother(name: string, instanceId: string | undefined, host?: string, strictUnidentified = false): boolean {
+   *  When `strictUnidentified` is true (swarm config active), callers without `instanceId` cannot steal a leased name.
+   *  When `reclaim.allowPaneReclaim` is true (config active) and `(host, wakePane, agent)` all match the lease,
+   *  a restarted process in the same pane reclaims the offline seat's name. */
+  heldByAnother(
+    name: string,
+    instanceId: string | undefined,
+    host?: string,
+    strictUnidentified = false,
+    reclaim?: LeaseReclaimContext,
+  ): boolean {
     const lease = this.leases.get(name)
     if (!lease || this.now() - lease.lastSeen >= this.ttlMs) return false
     if (!instanceId) return strictUnidentified
-    return !this.sameHolder(lease, instanceId, host)
+    if (this.sameHolder(lease, instanceId, host)) return false
+    if (reclaim?.allowPaneReclaim && this.samePaneSeat(lease, host, reclaim.wakePane, reclaim.agent)) return false
+    return true
   }
 
   /** End every lease whose holder has not been seen within the lease time. Returns how many. */
@@ -111,13 +136,25 @@ export class NameLeases {
     return !lease.host || !host || lease.host === host
   }
 
-  private hold(name: string, instanceId: string, host?: string): void {
+  private samePaneSeat(lease: NameLease, host?: string, wakePane?: string, agent?: string): boolean {
+    if (!lease.host || !host || lease.host !== host) return false
+    if (!lease.wakePane || !wakePane || lease.wakePane !== wakePane) return false
+    if (!lease.agent || !agent || lease.agent !== agent.toLowerCase()) return false
+    return true
+  }
+
+  private hold(name: string, instanceId: string, host?: string, wakePane?: string, agent?: string): void {
     for (const [held, lease] of this.leases) {
       if (this.sameHolder(lease, instanceId, host) && held !== name) this.leases.delete(held)
     }
-    this.leases.set(name, host !== undefined
-      ? { instanceId, host, lastSeen: this.now() }
-      : { instanceId, lastSeen: this.now() })
+    const normAgent = agent ? agent.toLowerCase() : undefined
+    this.leases.set(name, {
+      instanceId,
+      ...(host !== undefined && { host }),
+      ...(wakePane !== undefined && { wakePane }),
+      ...(normAgent !== undefined && { agent: normAgent }),
+      lastSeen: this.now(),
+    })
   }
 
   private save(): void {

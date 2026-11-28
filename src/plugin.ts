@@ -128,6 +128,7 @@ export interface ConnectToRouterOptions {
   readonly swarm?: string
   readonly generated?: boolean
   readonly role?: string
+  readonly wakePane?: string
   readonly onRenamed?: (name: string) => void
   readonly onMessage?: (content: string, meta: ChannelMeta) => void
   readonly pendingRequests?: Map<string, PendingRequest>
@@ -174,6 +175,7 @@ export function buildRegisterFrame(opts: {
   swarm?: string
   generated?: boolean
   role?: string
+  wakePane?: string
 }): string {
   return JSON.stringify({
     type: 'register',
@@ -191,7 +193,18 @@ export function buildRegisterFrame(opts: {
     ...(opts.swarm && { swarm: opts.swarm }),
     ...(opts.generated && { generated: true }),
     ...(opts.role && { role: opts.role }),
+    ...(opts.wakePane && { wakePane: opts.wakePane }),
   })
+}
+
+export function formatBusSessionLine(
+  s: { name: string; projectPath: string; swarm?: string; master?: boolean; term?: number },
+  currentName: string,
+): string {
+  const masterTag = s.master
+    ? (typeof s.term === 'number' ? `  (master, term ${s.term})` : '  (master)')
+    : ''
+  return `- ${s.name}${s.name === currentName ? '  (you)' : ''}  [${s.projectPath}]${s.swarm ? `  (swarm: ${s.swarm})` : ''}${masterTag}`
 }
 
 /** Connect to the router via WebSocket and register. */
@@ -236,6 +249,7 @@ export async function connectToRouter(opts: ConnectToRouterOptions): Promise<Con
         swarm: opts.swarm,
         generated: opts.generated,
         role: opts.role,
+        wakePane: opts.wakePane,
       }))
     }
 
@@ -1202,6 +1216,7 @@ export async function startPlugin(): Promise<void> {
       swarm: lastRawSwarm,
       generated: isGenerated,
       role,
+      wakePane: ownPane?.paneId ?? wakePane,
     }))
   }
 
@@ -1245,6 +1260,7 @@ export async function startPlugin(): Promise<void> {
         swarm: lastRawSwarm,
         generated: isGenerated,
         role,
+        wakePane: ownPane?.paneId ?? wakePane,
         ...((retired || activeExplicit.name) ? { takeover: false, reclaimOnly: retired } : assigned ? { takeover: false } : configuredName && { takeover: true }),
         onRenamed: name => { currentName = name },
         onMessage,
@@ -1794,8 +1810,8 @@ export async function startPlugin(): Promise<void> {
         }
         case 'bus_sessions': {
           const result = await sendToolRequest({ type: 'listSessions', ...(swarmArg && { swarm: swarmArg }) })
-          const list = JSON.parse(result) as Array<{ name: string; projectPath: string; connectedAt: string; swarm?: string }>
-          const lines = list.map(s => `- ${s.name}${s.name === currentName ? '  (you)' : ''}  [${s.projectPath}]${s.swarm ? `  (swarm: ${s.swarm})` : ''}`)
+          const list = JSON.parse(result) as Array<{ name: string; projectPath: string; connectedAt: string; swarm?: string; master?: boolean; term?: number }>
+          const lines = list.map(s => formatBusSessionLine(s, currentName))
           return { content: [{ type: 'text', text: `Connected sessions:\n${lines.join('\n')}` }] }
         }
         case 'check_inbox': {

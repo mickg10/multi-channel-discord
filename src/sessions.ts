@@ -9,7 +9,7 @@ import type { SessionEntry, BufferedMessage, WsMessage, ProjectHistoryEntry, Cha
 import { SessionNotFoundError } from './errors.js'
 import { getStateDir } from './access.js'
 import { BUS_ALIAS_MAX } from './bus-alias.js'
-import type { NameLeases } from './name-leases.js'
+import type { LeaseReclaimContext, NameLeases } from './name-leases.js'
 import type { WsLike } from './ws.js'
 
 interface SessionSlot {
@@ -23,6 +23,7 @@ interface SessionSlot {
    *  client takes no part in name leases: it is named exactly as before. */
   readonly identified: boolean
   readonly agent?: string
+  readonly wakePane?: string
   readonly conversationId?: string
   readonly lastPongAt?: () => number | undefined
   readonly connectedAt: number
@@ -35,6 +36,7 @@ interface SessionSlot {
 export interface SessionIdentity {
   readonly lastPongAt?: () => number | undefined
   readonly agent?: string
+  readonly wakePane?: string
   readonly conversationId?: string
   readonly host?: string
   readonly swarm?: string
@@ -69,7 +71,7 @@ export class SessionManager {
    *  A plain registration is kept off names leased to other instances. An `exact` one
    *  (a takeover, or reclaiming a name the client was moved off) asks for that name and
    *  is held by nothing but a live session. */
-  registerSession(send: (msg: string) => void, name: string, projectPath: string, instanceId?: string, reserved?: (name: string) => boolean, identity?: SessionIdentity, exact = false, strictUnidentified = false): string {
+  registerSession(send: (msg: string) => void, name: string, projectPath: string, instanceId?: string, reserved?: (name: string) => boolean, identity?: SessionIdentity, exact = false, strictUnidentified = false, reclaim?: LeaseReclaimContext): string {
     const swarm = identity?.swarm ?? 'default'
     const host = identity?.host
     // Deduplicate: if same (host, instanceId, swarm) is already registered, add send callback to existing.
@@ -80,13 +82,13 @@ export class SessionManager {
         if (slot.identified && slot.instanceId === instanceId && slot.host === host && slot.swarm === swarm) {
           slot.extraSends.push(send)
           if (identity?.ws) slot.sockets.add(identity.ws)
-          this.leases?.touch(existingName, instanceId, host)
+          this.leases?.touch(existingName, instanceId, host, slot.wakePane ?? identity?.wakePane, slot.agent ?? identity?.agent)
           return existingName
         }
       }
     }
 
-    const actualName = this.resolveCollision(name, reserved, undefined, exact ? undefined : instanceId, host, exact ? false : strictUnidentified)
+    const actualName = this.resolveCollision(name, reserved, undefined, exact ? undefined : instanceId, host, exact ? false : strictUnidentified, exact ? undefined : reclaim)
     const sockets = new Set<WsLike>()
     if (identity?.ws) sockets.add(identity.ws)
     this.sessions.set(actualName, {
@@ -98,6 +100,7 @@ export class SessionManager {
       requestedSwarm: identity?.requestedSwarm,
       identified: !!instanceId,
       agent: identity?.agent,
+      wakePane: identity?.wakePane,
       conversationId: identity?.conversationId,
       lastPongAt: identity?.lastPongAt,
       connectedAt: Date.now(),
@@ -106,7 +109,7 @@ export class SessionManager {
       extraSends: [],
       sockets,
     })
-    if (instanceId) this.leases?.touch(actualName, instanceId, host)
+    if (instanceId) this.leases?.touch(actualName, instanceId, host, identity?.wakePane, identity?.agent)
     return actualName
   }
 
@@ -142,10 +145,11 @@ export class SessionManager {
     host?: string,
     ignoreLiveName?: string,
     strictUnidentified = false,
+    reclaim?: LeaseReclaimContext,
   ): boolean {
     return (name !== ignoreLiveName && this.sessions.has(name)) ||
       reserved?.(name) === true ||
-      this.leases?.heldByAnother(name, claimant, host, strictUnidentified) === true
+      this.leases?.heldByAnother(name, claimant, host, strictUnidentified, reclaim) === true
   }
 
   /** Remove a session from the routing table. Also cleans up any extraSends references to this session's send callback. */
@@ -159,7 +163,7 @@ export class SessionManager {
     this.buffers.delete(name)
     // The lease outlives the connection: a client that is coming back (or a router that is
     // restarting) finds its name held, until the lease expires.
-    if (slot.identified) this.leases?.touch(name, slot.instanceId, slot.host)
+    if (slot.identified) this.leases?.touch(name, slot.instanceId, slot.host, slot.wakePane, slot.agent)
     if (this.active === name) {
       this.active = null
     }
@@ -272,7 +276,7 @@ export class SessionManager {
     this.sessions.set(actualName, moved)
     for (const sock of moved.sockets) sock.data.sessionName = actualName
     // the lease follows the session, and leaves the old name with it
-    if (moved.identified) this.leases?.touch(actualName, moved.instanceId, moved.host)
+    if (moved.identified) this.leases?.touch(actualName, moved.instanceId, moved.host, moved.wakePane, moved.agent)
 
     const buf = this.buffers.get(oldName)
     if (buf) {
@@ -408,7 +412,7 @@ export class SessionManager {
   /** Mark every connected instance as seen, so that its lease lasts as long as it stays connected. */
   refreshLeases(): void {
     this.leases?.touchAll(
-      [...this.sessions].flatMap(([name, slot]) => slot.identified ? [[name, slot.instanceId, slot.host] as const] : []),
+      [...this.sessions].flatMap(([name, slot]) => slot.identified ? [[name, slot.instanceId, slot.host, slot.wakePane, slot.agent] as const] : []),
     )
   }
 
@@ -419,10 +423,11 @@ export class SessionManager {
     claimant?: string,
     host?: string,
     strictUnidentified = false,
+    reclaim?: LeaseReclaimContext,
   ): string {
     const inUse = (candidate: string) =>
       (candidate !== previous && this.sessions.has(candidate)) || reserved?.(candidate) ||
-      this.leases?.heldByAnother(candidate, claimant, host, strictUnidentified) === true
+      this.leases?.heldByAnother(candidate, claimant, host, strictUnidentified, reclaim) === true
     if (!inUse(name)) return name
     let suffix = 2
     let candidate: string
