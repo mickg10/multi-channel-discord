@@ -42,6 +42,9 @@ const bun = process.execPath
 // The agent process, for the client's naming / instance id / tmux lookup.
 process.env.DISCORD_PARENT_PID ??= String(process.ppid)
 
+// Preserve the workspace cwd the agent spawned us in (before spawning plugin.ts with cwd: codeDir).
+process.env.DISCORD_SUPERVISOR_CWD ??= process.cwd()
+
 // A supervisor survives child updates and identifies a single non-Claude MCP instance.
 process.env.DISCORD_SUPERVISOR_PID = String(process.pid)
 
