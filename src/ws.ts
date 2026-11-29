@@ -2951,8 +2951,9 @@ function resolveCrossSwarmMirror(
   if (targets.length === 1) {
     const targetName = targets[0]!
     const targetSwarm = knownSwarm(deps, targetName) ?? DEFAULT_SWARM
-    if (fromSwarm === targetSwarm) return null
-    return { from, fromSwarm, toLabel: targetName, toSwarm: targetSwarm }
+    if (fromSwarm !== targetSwarm) {
+      return { from, fromSwarm, toLabel: targetName, toSwarm: targetSwarm }
+    }
   }
   if (fromSwarm !== channelSwarm) {
     return { from, fromSwarm, toLabel, toSwarm: channelSwarm }

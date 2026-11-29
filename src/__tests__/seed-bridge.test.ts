@@ -443,6 +443,45 @@ describe('§11 seed bridge, crossAddress isolation, reserved bridge, and fault c
     expect(seedObs.frames.some(f => f.type === 'message')).toBe(false)
   })
 
+  test('two default crossSwarm seats posting inside a foreign test1 channel mirror to seed:bridge (while default posts do not)', async () => {
+    const w = await makeSeedWorld({
+      swarms: {
+        seed: {},
+        test1: {},
+      },
+      crossSwarm: ['claude@mac:ops1', 'claude@mac:ops2'],
+    })
+
+    const ops1 = w.connect('claude@mac:ops1', 'agents', 'o1')
+    const ops2 = w.connect('claude@mac:ops2', 'agents', 'o2')
+
+    // Same-swarm post in default between two default crossSwarm seats -> NOT mirrored, bridge stays absent
+    ops1.send({ type: 'busPost', to: 'claude@mac:ops2', text: 'default internal note', requestId: 'def-1' })
+    await tick(30)
+    expect(w.swarmChannels.bridgeChannelId(SEED_SWARM)).toBeUndefined()
+
+    // Post between two default crossSwarm seats inside a foreign test1 topic channel -> MIRRORED to seed:bridge
+    const t1Topic = await w.deps.channelOps!.create('t1-topic', 'topic', 'test1')
+    ops1.send({ type: 'channelPost', channel: t1Topic.id, swarm: 'test1', to: 'claude@mac:ops2', text: 'ops coord in test1 topic', requestId: 't1-ch' })
+    ops2.send({ type: 'busPost', swarm: 'test1', to: 'claude@mac:ops1', text: 'ops coord in test1 general', requestId: 't1-bus' })
+    await tick(40)
+
+    const bridgeId = w.swarmChannels.bridgeChannelId(SEED_SWARM)
+    expect(bridgeId).toBeDefined()
+    const bridgePosts = w.sent.filter(s => s.chatId === bridgeId)
+    expect(bridgePosts).toContainEqual({
+      chatId: bridgeId!,
+      content: '[claude@mac:ops1 (default) → claude@mac:ops2 (test1)] ops coord in test1 topic',
+      suppressMentions: true,
+    })
+    expect(bridgePosts).toContainEqual({
+      chatId: bridgeId!,
+      content: '[claude@mac:ops2 (default) → claude@mac:ops1 (test1)] ops coord in test1 general',
+      suppressMentions: true,
+    })
+    expect(bridgePosts.some(p => p.content.includes('default internal note'))).toBe(false)
+  })
+
   test('when seed swarm is not configured, cross-swarm posts and faults change nothing', async () => {
     const w = await makeSeedWorld({
       swarms: { cfd: {} },
