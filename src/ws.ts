@@ -3171,12 +3171,20 @@ function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result:
   const dispatch = deps.cheapDispatch!
   const { decision, usage, latencyMs } = result
   const key = JSON.stringify([bouncing ? 'dispatch-bounce' : 'cheap-dispatch', job.swarm, job.id])
+  const settle = (owner: string, holder?: string) => {
+    try {
+      if (bouncing) dispatch.markBounced(job.id)
+      else dispatch.finish(job, owner, holder)
+      deps.inboxes?.forgetPublish(key)
+    } catch {
+      // The inbox already has the mail and its deduplication receipt. Leave it in place for recovery.
+      process.stderr.write('cheap dispatch: inbox committed, could not clear dispatch state\n')
+    }
+  }
   const previous = deps.inboxes?.publish(key)
   if (previous) {
     const owner = previous.result.committed[0]!
-    if (bouncing) dispatch.markBounced(job.id)
-    else dispatch.finish(job, owner, previous.holder)
-    deps.inboxes?.forgetPublish(key)
+    settle(owner, previous.holder)
     return owner
   }
 
@@ -3197,7 +3205,7 @@ function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result:
     try {
       const delivered = deliver(deps, owner, job.text, {
         ...job.meta, to: owner, routed: bouncing ? 'bounced' : 'cheap-dispatch',
-        ...(!bouncing && { cheap_dispatch: { ...decision, owner, escalate } }),
+        ...(!bouncing && { dispatch_rule: decision.rule, dispatch_reason: decision.reason, dispatch_escalate: String(escalate) }),
       }, undefined, {
         key, holder, swarm: isCrossSwarm(deps, owner) ? callerSwarm(deps, owner) : job.swarm,
       })
@@ -3206,9 +3214,7 @@ function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result:
       failure = err
       continue
     }
-    if (bouncing) dispatch.markBounced(job.id)
-    else dispatch.finish(job, owner, holder)
-    deps.inboxes?.forgetPublish(key)
+    settle(owner, holder)
     dispatch.model.log({
       event: bouncing ? 'cheap_dispatch_bounce' : 'cheap_dispatch',
       messageId: job.id, channel: redactDispatchText(job.meta.channel ?? job.meta.chat_id ?? ''),
@@ -3221,7 +3227,7 @@ function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result:
   throw failure ?? new Error('inbox_commit_failed')
 }
 
-function routeCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, pool: readonly string[]): string[] {
+function routeCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, members: readonly string[], pool: readonly string[]): string[] {
   const dispatch = deps.cheapDispatch!
   if (dispatch.has(job.id)) return []
   const finish = (result: DispatchResult) => {
@@ -3251,7 +3257,7 @@ function routeCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, pool: rea
     try {
       result = await dispatch.model.choose({
         text: job.text, channel: job.meta.channel ?? 'bus', recent,
-        roles: dispatch.roster(), known: new Set(pool), fallback: dispatchFallback(deps, job),
+        roles: dispatch.roster(), known: new Set(members), fallback: dispatchFallback(deps, job),
       })
     } catch { result = dispatch.model.fallback(dispatchFallback(deps, job), 'dispatch_failed') }
     let owner: string
@@ -3289,10 +3295,14 @@ function handleCheapBounce(ws: WsLike, parsed: { requestId?: string; messageId?:
     return
   }
   if (mail.bounced) { sendOperationError(ws, parsed.requestId, 'already_bounced'); return }
-  const owner = deliverCheapDispatch(deps, mail, {
-    decision: { owner: dispatch.model.owner, escalate: true, reason: 'Owner bounced the post', rule: 'bounce' }, latencyMs: 0,
-  }, true)
-  if (parsed.requestId) sendToolResult(ws, parsed.requestId, true, owner)
+  try {
+    const owner = deliverCheapDispatch(deps, mail, {
+      decision: { owner: dispatch.model.owner, escalate: true, reason: 'Owner bounced the post', rule: 'bounce' }, latencyMs: 0,
+    }, true)
+    if (parsed.requestId) sendToolResult(ws, parsed.requestId, true, owner)
+  } catch (err) {
+    sendOperationError(ws, parsed.requestId, inboxError(err))
+  }
 }
 
 /** Dispatcher re-delivers a stored human post. Scoped to the dispatcher's swarm (§4). */
@@ -3506,7 +3516,7 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
     if (!owner || owner === deps.cheapDispatch.model.owner) {
       return routeCheapDispatch(deps, {
         id: meta.message_id, swarm: effectiveSwarm, text: content, meta: { ...meta, ...replyMeta },
-      }, pool)
+      }, members, pool)
     }
   }
   const one = oneHumanTarget(deps, meta, members, effectiveSwarm)

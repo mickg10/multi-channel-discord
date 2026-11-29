@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ChannelMeta } from './types.js'
 
@@ -56,6 +56,11 @@ export function redactDispatchText(text: string): string {
     .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{28,}(?![A-Za-z0-9_-])/g, '[TOKEN]')
 }
 
+export function isDispatchContext(content: string): boolean {
+  const text = content.trim()
+  return !!text && !/^(?:dispatching\b|routed to\b|not routed:|not delivered|⏸\s*queued:|released original post to\b|swarm_not_ready:)/i.test(text)
+}
+
 export function dispatchUserPrompt(channel: string, recent: readonly string[], text: string): string {
   const context = recent.slice(-2).map(line => redactDispatchText(line).replace(/[\r\n]+/g, ' ').slice(0, 200))
   return `Channel: #${redactDispatchText(channel)}\nRecent bus messages in channel:\n${context.join('\n')}\n\nMick's post:\n${redactDispatchText(text).slice(0, 700)}`
@@ -96,7 +101,9 @@ interface DispatchOptions {
   log?: Log
 }
 
-class RequestFailure extends Error {}
+class RequestFailure extends Error {
+  constructor(code: string, readonly transport = true) { super(code) }
+}
 
 export class DispatchModel {
   readonly owner: string
@@ -115,7 +122,7 @@ export class DispatchModel {
 
   precheck(text: string, recent: readonly string[]): DispatchResult | undefined {
     if (text.length > 350) return this.escalation('long_post', 'Post exceeds 350 characters')
-    const meaningful = recent.slice(-2).some(line => line.trim() && !/^(?:routed to\b|dispatching\b)/i.test(line.trim()))
+    const meaningful = recent.slice(-2).some(isDispatchContext)
     if (text.trim().length < 25 && !meaningful) return this.escalation('short_no_context', 'Short reply without recent context')
   }
 
@@ -137,8 +144,7 @@ export class DispatchModel {
   }
 
   async choose(input: DispatchInput): Promise<DispatchResult> {
-    const precheck = this.precheck(input.text, input.recent)
-    if (precheck) return precheck
+    // The first caller after cooldown probes. Other callers use legacy routing until it finishes.
     if (this.state === 'half-open') return this.fallback(input.fallback, 'breaker_half_open')
     if (this.state === 'open') {
       if (this.now() - this.openedAt < (this.options.cooldownMs ?? 60_000)) return this.fallback(input.fallback, 'breaker_open')
@@ -155,8 +161,15 @@ export class DispatchModel {
       return { ...result, latencyMs: this.now() - start }
     } catch (err) {
       if (this.epoch === epoch) {
-        this.failures++
-        if ((this.state as BreakerState) === 'half-open' || this.failures >= (this.options.failureLimit ?? 3)) this.transition('open')
+        const probing = (this.state as BreakerState) === 'half-open'
+        if (!(err instanceof RequestFailure) || err.transport) {
+          this.failures++
+          if (probing || this.failures >= (this.options.failureLimit ?? 3)) this.transition('open')
+        } else if (probing) {
+          // A valid API envelope confirms the transport recovered, even when the decision is unusable.
+          this.failures = 0
+          this.transition('closed')
+        }
       }
       return this.fallback(input.fallback, err instanceof RequestFailure ? err.message : 'network_error', this.now() - start)
     }
@@ -189,20 +202,24 @@ export class DispatchModel {
             response_format: { type: 'json_object' },
           }),
         })
-        if (!res.ok) throw new RequestFailure(`http_${res.status}`)
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {})
+          throw new RequestFailure(`http_${res.status}`)
+        }
         const body = await res.json().catch(() => { throw new RequestFailure('bad_json') }) as {
           choices?: Array<{ message?: { content?: string } }>
           usage?: Partial<Usage>
         }
         const raw = body?.choices?.[0]?.message?.content
+        if (typeof raw !== 'string') throw new RequestFailure('bad_json')
         let result: Partial<DispatchDecision>
-        try { result = JSON.parse(raw ?? '') } catch { throw new RequestFailure('bad_json') }
+        try { result = JSON.parse(raw) } catch { throw new RequestFailure('bad_json', false) }
         if (!result || typeof result.owner !== 'string' || typeof result.escalate !== 'boolean' || typeof result.reason !== 'string') {
-          throw new RequestFailure('bad_json')
+          throw new RequestFailure('bad_json', false)
         }
         const pickedCoordinator = result.owner === this.owner || result.owner === DEFAULT_DISPATCH_OWNER
         if (!pickedCoordinator && (!input.known.has(result.owner) || !Object.hasOwn(input.roles, result.owner))) {
-          throw new RequestFailure('unknown_owner')
+          throw new RequestFailure('unknown_owner', false)
         }
         const escalate = result.escalate || pickedCoordinator
         return {
@@ -262,6 +279,10 @@ export class CheapDispatch {
     const fd = openSync(tmp, 'w', 0o600)
     try { writeFileSync(fd, JSON.stringify(data) + '\n'); fsyncSync(fd) } finally { closeSync(fd) }
     renameSync(tmp, join(this.dir, file))
+    this.syncDirectory()
+  }
+
+  private syncDirectory(): void {
     const dir = openSync(this.dir, 'r')
     try { fsyncSync(dir) } finally { closeSync(dir) }
   }
@@ -273,6 +294,7 @@ export class CheapDispatch {
   }
 
   remember(channel: string, content: string): void {
+    if (!isDispatchContext(content)) return
     const history = [...(this.recent.get(channel) ?? []), redactDispatchText(content).slice(0, 200)].slice(-2)
     this.recent.delete(channel)
     this.recent.set(channel, history)
@@ -299,7 +321,12 @@ export class CheapDispatch {
     if (!Object.hasOwn(this.pending, job.id)) return
     const pending = { ...this.pending }
     delete pending[job.id]
-    this.write('cheap-dispatch-pending.json', pending)
+    if (Object.keys(pending).length) {
+      this.write('cheap-dispatch-pending.json', pending)
+    } else {
+      rmSync(join(this.dir, 'cheap-dispatch-pending.json'), { force: true })
+      this.syncDirectory()
+    }
     this.pending = pending
   }
 

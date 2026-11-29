@@ -1,4 +1,3 @@
-import type { DispatchDecision } from './cheap-dispatch.js'
 import { createHash } from 'node:crypto'
 
 // ============================================================
@@ -6,7 +5,7 @@ import { createHash } from 'node:crypto'
 // ============================================================
 
 /** Metadata attached to routed messages (Discord context). */
-export type ChannelMeta = Readonly<Record<string, string | DispatchDecision | undefined>> & {
+export type ChannelMeta = Readonly<Record<string, string | undefined>> & {
   readonly chat_id?: string
   readonly message_id?: string
   readonly user?: string
@@ -14,13 +13,6 @@ export type ChannelMeta = Readonly<Record<string, string | DispatchDecision | un
   readonly ts?: string
   readonly attachment_count?: string
   readonly attachments?: string
-  readonly from?: string
-  readonly from_human?: string
-  readonly channel?: string
-  readonly question_id?: string
-  readonly unbound_reply?: string
-  readonly in_reply_to?: string
-  readonly cheap_dispatch?: DispatchDecision
   readonly type?: string
 }
 

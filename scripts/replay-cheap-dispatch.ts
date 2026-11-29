@@ -1,9 +1,9 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_DISPATCH_OWNER, DISPATCH_ROSTER, DispatchModel } from '../src/cheap-dispatch.js'
+import { DEFAULT_DISPATCH_OWNER, DISPATCH_ROSTER, DispatchModel, isDispatchContext } from '../src/cheap-dispatch.js'
 
-interface Row { n: number; ts: number | string; ch: string; text: string; cls: string; gt: string; how: string }
+interface Row { n: number; ts: number | string; ch: string; text: string; cls: string; gt: string; how: string; era: boolean; tagged: boolean }
 interface Message { ch: string; t: number | string; author: string; content: string }
 interface Recording { n: number; j: unknown; u: unknown; lat: number }
 
@@ -19,9 +19,11 @@ const archived = mode === '--recorded' ? new Map(read<Recording[]>('res_dsoff.js
 const key = mode === '--live' ? readFileSync(join(homedir(), 'src/ops/aikeys/deepseek'), 'utf8').trim().split(/\s+/).at(-1) : 'recorded'
 const known = new Set(Object.keys(DISPATCH_ROSTER))
 const results: Recording[] = []
-const sample = archived ? rows.filter(row => archived.has(row.n)) : rows
+const sample = rows.filter(row => row.era && !row.tagged && (!archived || archived.has(row.n)))
 for (const row of sample) {
-  const recent = messages.filter(message => message.ch === row.ch && message.t < row.ts && message.author === 'mickbot')
+  const recent = messages.filter(message => message.ch === row.ch && message.t < row.ts &&
+    message.author === 'mickbot' && isDispatchContext(message.content))
+    .sort((a, b) => a.t < b.t ? -1 : a.t > b.t ? 1 : 0)
     .slice(-2).map(message => message.content)
   const recorded = archived?.get(row.n)
   const model = new DispatchModel({
@@ -30,7 +32,8 @@ for (const row of sample) {
       choices: [{ message: { content: JSON.stringify(recorded.j) } }], usage: recorded.u,
     }) }),
   })
-  const result = await model.choose({ text: row.text, channel: row.ch, roles: DISPATCH_ROSTER, known, recent, fallback: DEFAULT_DISPATCH_OWNER })
+  const result = model.precheck(row.text, recent) ??
+    await model.choose({ text: row.text, channel: row.ch, roles: DISPATCH_ROSTER, known, recent, fallback: DEFAULT_DISPATCH_OWNER })
   results.push({ n: row.n, j: result.decision, u: result.usage ?? {}, lat: result.latencyMs / 1000 })
 }
 writeFileSync(output, JSON.stringify(results) + '\n', { mode: 0o600 })

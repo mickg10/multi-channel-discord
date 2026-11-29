@@ -1,4 +1,3 @@
-import type { ChannelMeta } from './types.js'
 /**
  * Wake policy for the agent bus.
  *
@@ -69,7 +68,7 @@ export class CostClasses {
  */
 export class HumanMail {
   private readonly partitions = new Map<string, {
-    items: Map<string, { content: string; meta: ChannelMeta; swarm: string }>
+    items: Map<string, { content: string; meta: Record<string, string | undefined>; swarm: string }>
     ids: string[]
   }>()
 
@@ -87,7 +86,7 @@ export class HumanMail {
     }
   }
 
-  get(id: string, swarm?: string): { content: string; meta: ChannelMeta; swarm: string } | undefined {
+  get(id: string, swarm?: string): { content: string; meta: Record<string, string | undefined>; swarm: string } | undefined {
     if (swarm !== undefined) return this.partitions.get(swarm)?.items.get(id)
     for (const part of this.partitions.values()) {
       const hit = part.items.get(id)
@@ -110,7 +109,7 @@ export class Conversations {
 }
 
 /** One directed inbox line. question_id and in_reply_to stay visible so two short replies are not the same. */
-export function formatInboxLine(m: { content: string; meta: ChannelMeta; at: string }): string {
+export function formatInboxLine(m: { content: string; meta: { [key: string]: string | undefined }; at: string }): string {
   const from = m.meta.from ?? m.meta.user ?? 'unknown'
   const where = m.meta.source === 'agent-bus'
     ? `#${m.meta.channel ?? 'bus'} chat_id=${m.meta.chat_id ?? '?'}`
@@ -120,7 +119,8 @@ export function formatInboxLine(m: { content: string; meta: ChannelMeta; at: str
     m.meta.question_id ? `question_id=${m.meta.question_id}` : '',
     m.meta.in_reply_to ? `in_reply_to=${m.meta.in_reply_to}` : '',
   ].filter(Boolean).join(' ')
-  return `[${m.meta.ts ?? m.at}] (${where}) from ${from}${ids ? ` ${ids}` : ''}:\n${m.content}`
+  const dispatch = m.meta.dispatch_reason ? `\nDispatch (${m.meta.dispatch_rule}): ${m.meta.dispatch_reason}` : ''
+  return `[${m.meta.ts ?? m.at}] (${where}) from ${from}${ids ? ` ${ids}` : ''}:${dispatch}\n${m.content}`
 }
 
 /** Last time a session posted. Separate from "connected" and from inbox depth. */

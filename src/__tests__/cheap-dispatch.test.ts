@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -9,6 +9,7 @@ import {
 import { Inboxes } from '../inboxes.js'
 import { SessionManager, ProjectHistory } from '../sessions.js'
 import type { ChannelMeta } from '../types.js'
+import { formatInboxLine } from '../wake.js'
 import { createWsHandlers, recoverCheapDispatch, routeHumanBusMessage, type WsDeps, type WsLike } from '../ws.js'
 
 const chosen = 'codex@mac'
@@ -63,8 +64,8 @@ function fixture(options: { fetch?: MockFetch; timeoutMs?: number; enabled?: boo
     send({ type: 'register', name, instanceId: 'instance-' + ++next, projectPath: '/pilot' })
     return { send, frames, disconnect: () => handlers.close(ws), mail: () => frames.filter(frame => frame.type === 'message') }
   }
-  function route(text = body, message = meta) {
-    return routeHumanBusMessage(text, message, deps.sessions, undefined, deps)
+  function route(text = body, message = meta, audience?: readonly string[]) {
+    return routeHumanBusMessage(text, message, deps.sessions, audience, deps)
   }
   async function finish() {
     const deadline = Date.now() + 1000
@@ -93,7 +94,7 @@ test('long post and short reply without context escalate synchronously without a
   const master = f.connect(defaultOwner)
   expect(f.route('x'.repeat(351))).toEqual([defaultOwner])
   expect(f.route('yes', { ...meta, message_id: 'short' })).toEqual([defaultOwner])
-  expect(master.mail().map(frame => frame.meta?.cheap_dispatch?.rule)).toEqual(['long_post', 'short_no_context'])
+  expect(master.mail().map(frame => frame.meta?.dispatch_rule)).toEqual(['long_post', 'short_no_context'])
 })
 
 test('async route emits per-message notes and honors model escalation', async () => {
@@ -103,7 +104,9 @@ test('async route emits per-message notes and honors model escalation', async ()
   expect(f.route()).toEqual([])
   expect(f.notes).toEqual(['dispatching'])
   await f.finish()
-  expect(master.mail()[0]?.meta).toMatchObject({ routed: 'cheap-dispatch', cheap_dispatch: { owner: defaultOwner, escalate: true } })
+  const received = master.mail()[0]!
+  expect(received.meta).toMatchObject({ routed: 'cheap-dispatch', to: defaultOwner, dispatch_escalate: 'true' })
+  expect(formatInboxLine({ content: received.content!, meta: received.meta!, at: '' })).toContain('Dispatch (model_escalation): Integration notes')
   expect(other.mail()).toHaveLength(0)
   expect(f.decisions).toEqual([`routed to ${defaultOwner} (cheap dispatch)`])
   expect(JSON.stringify(f.logs)).not.toContain(body)
@@ -175,6 +178,7 @@ test('crash between persist and deliver recovers text exactly once after restart
   recoverCheapDispatch(boot)
   expect(boot.inboxes.list(defaultOwner).map(entry => entry.content)).toEqual([body])
   expect(reopened.unresolved()).toHaveLength(0)
+  expect(existsSync(join(f.dir, 'cheap-dispatch-pending.json'))).toBe(false)
 })
 
 test('only the chosen owner can bounce once, with original text and a bounced marker', async () => {
@@ -240,10 +244,14 @@ test('reply with useful recent bot context reaches the model, even under 25 char
     return response(defaultOwner, false)
   } })
   f.dispatch!.remember('room', 'Review the release checklist')
+  for (const note of ['dispatching', 'routed to X (cheap dispatch)', 'not routed: offline', '⏸ Queued: no live master']) {
+    f.dispatch!.remember('room', note)
+  }
+  expect(f.dispatch!.context('room')).toEqual(['Review the release checklist'])
   const owner = f.connect(defaultOwner)
   expect(f.route('yes')).toEqual([])
   await f.finish()
-  expect(owner.mail()[0]?.meta?.cheap_dispatch).toMatchObject({ owner: defaultOwner, escalate: true, rule: 'model_escalation' })
+  expect(owner.mail()[0]?.meta).toMatchObject({ to: defaultOwner, dispatch_escalate: 'true', dispatch_rule: 'model_escalation' })
 })
 
 test('restart after inbox commit recognizes the saved delivery without enqueuing a duplicate', () => {
@@ -260,4 +268,56 @@ test('restart after inbox commit recognizes the saved delivery without enqueuing
   expect(restarted.deps.inboxes!.list(defaultOwner)).toHaveLength(0)
   expect(restarted.dispatch?.routed('post')?.owner).toBe(chosen)
   expect(restarted.dispatch?.unresolved()).toHaveLength(0)
+})
+
+test('known in-swarm specialist can be chosen on a topic without a subscription', async () => {
+  const f = fixture({ fetch: async (_url, options) => {
+    const request = JSON.parse(String(options?.body))
+    expect(request.messages[0].content).toContain(chosen + ' - ')
+    return response()
+  } })
+  const specialist = f.connect(chosen)
+  const subscriber = f.connect(legacy)
+  f.route(body, meta, [legacy])
+  await f.finish()
+  expect(specialist.mail()[0]?.meta?.to).toBe(chosen)
+  expect(subscriber.mail()).toHaveLength(0)
+})
+
+test('state I/O failure before and after inbox commit still returns the delivered owner', () => {
+  const f = fixture({ dispatcher: legacy })
+  const owner = f.connect(legacy)
+  mkdirSync(join(f.dir, 'cheap-dispatch-pending.json.tmp'))
+  mkdirSync(join(f.dir, 'cheap-dispatch-completed.json.tmp'))
+  expect(f.route()).toEqual([legacy])
+  expect(owner.mail()).toHaveLength(1)
+  expect(f.notes).toEqual([`routed to ${legacy} (cheap dispatch)`])
+  expect(f.logs).toContainEqual(expect.objectContaining({ error: 'pending_write_failed' }))
+  expect(f.deps.inboxes!.publish(JSON.stringify(['cheap-dispatch', 'default', 'post']))).toBeDefined()
+})
+
+test('breaker reopens on a failed probe but content errors leave the transport available', async () => {
+  let clock = 100
+  let calls = 0
+  const logs: Record<string, unknown>[] = []
+  const model = new DispatchModel({
+    key: 'fixture', now: () => clock, cooldownMs: 60, failureLimit: 1, log: event => logs.push(event),
+    fetch: async () => {
+      calls++
+      if (calls === 1) return response('unknown')
+      if (calls === 2) return Response.json({ choices: [{ message: { content: 'invalid' } }] })
+      return new Response('', { status: 500 })
+    },
+  })
+  const input = { text: body, recent: [], channel: 'general', roles: DISPATCH_ROSTER, known: new Set([chosen]), fallback: legacy }
+  expect((await model.choose(input)).error).toBe('unknown_owner')
+  expect((await model.choose(input)).error).toBe('bad_json')
+  expect(logs).toHaveLength(0)
+  expect((await model.choose(input)).error).toBe('http_500')
+  expect((await model.choose(input)).error).toBe('breaker_open')
+  clock += 60
+  expect((await model.choose(input)).error).toBe('http_500')
+  expect(logs.map(log => log.to)).toEqual(['open', 'half-open', 'open'])
+  expect((await model.choose(input)).error).toBe('breaker_open')
+  expect(calls).toBe(4)
 })

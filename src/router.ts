@@ -1,5 +1,4 @@
 #!/usr/bin/env bun
-import { configuredCheapDispatch } from './cheap-dispatch.js'
 /**
  * Router — Discord bot + WS server + multi-session coordinator.
  *
@@ -8,6 +7,7 @@ import { configuredCheapDispatch } from './cheap-dispatch.js'
  * and are sent to Discord by the router.
  */
 
+import { configuredCheapDispatch } from './cheap-dispatch.js'
 import { loadEnvFile, gate, checkApprovals, loadAccess, getStateDir } from './access.js'
 import { createDiscordClient, safeAttName, TypingManager } from './discord.js'
 import { SessionManager, ProjectHistory } from './sessions.js'
@@ -555,7 +555,7 @@ async function handleBusInbound(msg: Message): Promise<void> {
   }
   process.stderr.write(`discord: bus message from ${msg.author.username} -> ${delivered.join(',') || '(no sessions)'}\n`)
   if (delivered.length === 0) {
-    if (routeNote === 'queued_for_master') return
+    if (routeNote === 'queued_for_master' || routeNote === 'dispatching') return
     const hint = routeError ?? routeNote ?? 'not routed: no agent sessions are connected.'
     await msg.reply(hint).catch(() => {})
   } else {
