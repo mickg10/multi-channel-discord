@@ -12,7 +12,7 @@ import { loadEnvFile, gate, checkApprovals, loadAccess, getStateDir } from './ac
 import { createDiscordClient, safeAttName, TypingManager } from './discord.js'
 import { SessionManager, ProjectHistory } from './sessions.js'
 import { NameLeases } from './name-leases.js'
-import { recoverCheapDispatch, createSwarmCoordinator, demoteSwarmMaster, releaseQueuedMasterPost, createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
+import { parseChannelAssignments, recoverCheapDispatch, createSwarmCoordinator, demoteSwarmMaster, releaseQueuedMasterPost, createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
 import { SwarmConfig } from './swarm-config.js'
 import { SwarmJournal } from './swarm-journal.js'
 import { SwarmChannels, type ChannelClientLike, type GuildLike } from './swarm-channels.js'
@@ -176,11 +176,8 @@ const wakeBudget = new WakeBudget({
   premium: parseInt(process.env.DISCORD_WAKE_BUDGET_PREMIUM ?? '30', 10),
 })
 // channelId=session,channelId=session. Owner receives untargeted human posts when the dispatcher is offline.
-const channelOwners = new Map<string, string>()
-for (const pair of (process.env.DISCORD_CHANNEL_OWNERS ?? '').split(',')) {
-  const [id, owner] = pair.split('=').map(s => s.trim())
-  if (id && owner) channelOwners.set(id, owner)
-}
+const channelOwners = new Map(parseChannelAssignments(process.env.DISCORD_CHANNEL_OWNERS))
+const homeChannels = new Map(parseChannelAssignments(process.env.DISCORD_HOME_CHANNELS).map(([channel, name]) => [name, channel]))
 
 function parsePositiveNumber(raw: string | undefined): number | undefined {
   if (!raw?.trim()) return undefined
@@ -333,6 +330,7 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   budget: wakeBudget,
   dispatcher: process.env.DISCORD_DISPATCHER || undefined,
   channelOwners,
+  homeChannels,
   get agentChannels() { return isBusOrSwarmActive() ? agentChannels : undefined },
   get agentChannelOps() { return isBusOrSwarmActive() ? agentChannelOps : undefined },
   staggerMs: parseInt(process.env.DISCORD_ALL_STAGGER_MS ?? '0', 10),

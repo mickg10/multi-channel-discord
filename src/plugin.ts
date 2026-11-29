@@ -1449,7 +1449,7 @@ export async function startPlugin(): Promise<void> {
       },
       {
         name: 'bus_post',
-        description: 'Send a message to another AI agent (or all agents) over the shared Discord agent bus. The message is also shown in the bus channel for the human.',
+        description: 'Send a message to another AI agent (or all agents) over the shared Discord agent bus. With no channel, the Discord mirror goes to your home channel (or #general).',
         inputSchema: {
           type: 'object' as const,
           properties: {

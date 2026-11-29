@@ -145,6 +145,7 @@ export interface WsDeps {
   readonly dispatcher?: string
   /** Channel id → owner session. Used when the dispatcher is offline. */
   readonly channelOwners?: ReadonlyMap<string, string>
+  readonly homeChannels?: ReadonlyMap<string, string>
   /** Delay before premium/standard sessions are woken on an explicit @all. 0 = same turn, cheap first. */
   readonly staggerMs?: number
   /** Clarification for the human when a name was ambiguous or not exact. */
@@ -1844,7 +1845,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       for (const error of errors) sendError(ws, error)
       const core = parsed.chatId ? deps.swarmChannels?.isSwarmCoreChannel(parsed.chatId) : null
       if ((deps.busChannelId && parsed.chatId === deps.busChannelId) || core?.role === 'general') {
-        handleBusPost(ws, parsed.text, undefined, deps, files, { ...(requestId && { requestId }), ...(core && { swarm: core.swarm }) }, sender)
+        handleBusPost(ws, parsed.text, undefined, deps, files, { ...(requestId && { requestId }), ...(core && { swarm: core.swarm }) }, sender, false)
         break
       }
       void handleReply(ws, parsed.text, parsed.replyTo, files, deps, parsed.chatId, requestId, sender)
@@ -2113,10 +2114,10 @@ function handleReact(ws: WsLike, chatId: string, messageId: string, emoji: strin
   })()
 }
 
-async function sendToDiscordAwait(client: Client, chatId: string, text: string, files?: readonly DiscordFile[], nonce?: string): Promise<string | undefined> {
+async function sendToDiscordAwait(client: Client, chatId: string, text: string, files?: readonly DiscordFile[], nonce?: string, canSendHome?: () => boolean): Promise<string | undefined> {
   try {
     const ch = await fetchTextChannelOrNull(client, chatId)
-    if (!ch || !('send' in ch)) return undefined
+    if (!ch || !('send' in ch) || (canSendHome && (!canSendHome() || ch.isDMBased?.()))) return undefined
     const sent = await ch.send({ content: text, ...(files?.length && { files: [...files] }), ...(nonce && { nonce, enforceNonce: true }) })
     noteSent(sent.id)
     return sent.id
@@ -2695,12 +2696,37 @@ function canAccessDirectChannel(ws: WsLike, deps: Readonly<WsDeps>, channel: str
   return false
 }
 
+/** Parse channelId=session pairs. Keep repeated IDs so several homes can share a channel. */
+export function parseChannelAssignments(raw?: string): Array<[channel: string, name: string]> {
+  const assignments: Array<[string, string]> = []
+  for (const pair of (raw ?? '').split(',')) {
+    const [channel, name] = pair.split('=').map(value => value.trim())
+    if (channel && name) assignments.push([channel, name])
+  }
+  return assignments
+}
+
+function homeChannelFor(deps: Readonly<WsDeps>, name: string, generalId: string): string | undefined {
+  const homes = deps.homeChannels
+  const exact = homes?.get(name)
+  if (exact) return exact === generalId ? undefined : exact
+  let best: string | undefined
+  let longest = -1
+  for (const [pattern, channel] of homes ?? []) {
+    const length = pattern.length - 1
+    if (!pattern.endsWith('*') || length <= longest || !name.startsWith(pattern.slice(0, -1))) continue
+    best = channel
+    longest = length
+  }
+  return best === generalId ? undefined : best
+}
+
 /**
  * Post `[from → to] text` to the bus channel (so humans see the conversation).
  * `to` must be an exact session name. Omitting it mirrors the message and wakes nobody.
  * `to=all` or `to=@all:synthesis` is an explicit fan-out.
  */
-export function handleBusPost(ws: WsLike, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target): void {
+export function handleBusPost(ws: WsLike, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target, useHome = true): void {
   const from = ws.data.sessionName
   if (!from) {
     sendOperationError(ws, publish?.requestId, 'Cannot post to bus: not registered')
@@ -2711,7 +2737,8 @@ export function handleBusPost(ws: WsLike, text: string, to: string | undefined, 
       sendOperationError(ws, publish?.requestId, 'Agent bus disabled: router has no DISCORD_BUS_CHANNEL')
       return
     }
-    postToChannel(ws, deps.busChannelId, undefined, text, to, deps, files, publish, sender, DEFAULT_SWARM)
+    postToChannel(ws, deps.busChannelId, undefined, text, to, deps, files, publish, sender, DEFAULT_SWARM,
+      useHome ? homeChannelFor(deps, from, deps.busChannelId) : undefined)
     return
   }
   let targetSwarm = callerSwarm(deps, from)
@@ -2737,7 +2764,8 @@ export function handleBusPost(ws: WsLike, text: string, to: string | undefined, 
     sendOperationError(ws, publish?.requestId, targetSwarm === DEFAULT_SWARM ? 'Agent bus disabled: router has no DISCORD_BUS_CHANNEL' : 'swarm_not_ready')
     return
   }
-  postToChannel(ws, generalId, undefined, text, to, deps, files, publish, sender, targetSwarm)
+  postToChannel(ws, generalId, undefined, text, to, deps, files, publish, sender, targetSwarm,
+    useHome ? homeChannelFor(deps, from, generalId) : undefined)
 }
 
 export function channelSubscribers(deps: Readonly<WsDeps>, channelId: string): string[] {
@@ -2827,6 +2855,7 @@ async function handleChannelPost(ws: WsLike, msg: WsChannelPost, deps: Readonly<
 interface MirrorDelivery {
   messageId?: string
   copyId?: string
+  homeChannel?: string
 }
 
 const mirrorAttempts = new WeakMap<Inboxes, Map<string, {
@@ -2855,21 +2884,49 @@ function tryPublishMirror(deps: Readonly<WsDeps>, plan: PublishMirror, text: str
   const timeout = new Promise<MirrorDelivery>(resolve => {
     deadline = setTimeout(() => { expired = true; resolve({ ...delivered }) }, 2_000)
   })
-  const send = async (destination: { where: string; origin: string }, field: keyof MirrorDelivery) => {
+  const send = async (destination: { where: string; origin: string }, kind: 'main' | 'copy' | 'home',
+    homeExpired?: () => boolean): Promise<string | undefined> => {
     const chunks = chunk(`**[${plan.from} → ${plan.label}]**${destination.origin} ${text}`, deps.chunkLimit, deps.chunkMode)
     let first: string | undefined
     for (const [index, content] of chunks.entries()) {
-      if (expired) return
-      const nonceParts = field === 'copyId' ? [attemptKey, index, 'copy'] : [attemptKey, index]
+      if (expired || homeExpired?.()) return
+      const nonceParts = kind === 'main' ? [attemptKey, index] : [attemptKey, index, kind]
       const nonce = createHash('sha256').update(JSON.stringify(nonceParts)).digest('hex').slice(0, 25)
-      const messageId = await sendToDiscordAwait(deps.client, destination.where, content, index === 0 ? files : undefined, nonce)
+      const messageId = await sendToDiscordAwait(deps.client, destination.where, content, index === 0 ? files : undefined,
+        nonce, homeExpired && (() => !expired && !homeExpired()))
       if (!messageId) return
       first ??= messageId
     }
-    delivered[field] = first
+    return first
   }
-  const sends = plan.copyOnly ? [] : [send(plan, 'messageId')]
-  if (plan.copy) sends.push(send(plan.copy, 'copyId'))
+  const sendPrimary = async () => {
+    const home = plan.home
+    if (home) {
+      let homeExpired = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const homeTimeout = new Promise<undefined>(resolve => {
+        // Leave time in the existing mirror deadline for the general channel fallback.
+        timer = setTimeout(() => { homeExpired = true; resolve(undefined) }, 800)
+      })
+      const publishHome = async () => {
+        if (agentPostError(deps, home.channel, plan.from, plan.label)) return
+        const scoped = await assertChannelInSwarm(deps, plan.from, home.channel)
+        if (!scoped.ok || scoped.swarm !== home.swarm || scoped.dm || scoped.bridge) return
+        return send({ where: home.channel, origin: plan.origin }, 'home', () => homeExpired)
+      }
+      const messageId = await Promise.race([publishHome().catch(() => undefined), homeTimeout])
+        .finally(() => clearTimeout(timer))
+      if (messageId && !expired) {
+        delivered.messageId = messageId
+        delivered.homeChannel = home.channel
+        return
+      }
+      process.stdout.write(JSON.stringify({ event: 'home_channel_fallback', from: plan.from, channel: home.channel }) + '\n')
+    }
+    delivered.messageId = await send(plan, 'main')
+  }
+  const sends = plan.copyOnly ? [] : [sendPrimary()]
+  if (plan.copy) sends.push(send(plan.copy, 'copy').then(id => { delivered.copyId = id }))
   const attempt = Promise.race([Promise.all(sends).then(() => delivered), timeout]).finally(() => {
     clearTimeout(deadline)
     attempts?.delete(attemptKey)
@@ -2928,7 +2985,7 @@ async function mirrorToSeedBridge(
   }
 }
 
-function postToChannel(ws: WsLike, channelId: string, channelName: string | undefined, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target, channelSwarm = DEFAULT_SWARM): void {
+function postToChannel(ws: WsLike, channelId: string, channelName: string | undefined, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target, channelSwarm = DEFAULT_SWARM, home?: string): void {
   const from = ws.data.sessionName!
   const requestId = typeof publish?.requestId === 'string' ? publish.requestId : undefined
   const reply = (ok: boolean, data: string) => {
@@ -2958,9 +3015,9 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
     if (retryRestriction) { reply(false, retryRestriction); return }
     const copyOnly = retry.mirror.copyOnly
     const attemptKey = JSON.stringify([key, copyOnly ? 'uncommitted' : retry.at])
-    void tryPublishMirror(deps, retry.mirror, text, files, attemptKey).then(({ messageId, copyId }) => {
+    void tryPublishMirror(deps, retry.mirror, text, files, attemptKey).then(({ messageId, copyId, homeChannel }) => {
       const delivered = copyOnly ? copyId : messageId
-      if (delivered) inboxes!.publishMirrored(key, retry.at, delivered)
+      if (delivered) inboxes!.publishMirrored(key, retry.at, delivered, homeChannel)
       const result: PublishResult = delivered ? retry.result : copyOnly
         ? { ...retry.result, copy: 'failed' }
         : { ...retry.result, mirror: 'failed' }
@@ -3025,7 +3082,11 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
 
   const body = allMode === 'synthesis' ? `${text}\n\n(synthesis: read this channel for earlier replies before adding anything)` : text
   const result: PublishResult = { publish_id: id, committed: targets }
-  const mirror: PublishMirror = { where, label: toLabel, origin, copy, from, fingerprint: mirrorFingerprint(text, files), sender }
+  const mirror: PublishMirror = {
+    where, label: toLabel, origin, copy, from, fingerprint: mirrorFingerprint(text, files), sender,
+    // Human-directed posts keep the existing human destination and reply binding.
+    ...(home && toLabel !== 'human' && { home: { channel: home, swarm: channelSwarm } }),
+  }
   const messages = targets.map(name => {
     const stamped = admission(deps, name, meta)
     if (!stamped) throw new Error('unknown_target')
@@ -3041,13 +3102,13 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   if (seedMirror) void mirrorToSeedBridge(deps, seedMirror, text).catch(() => {})
   const activityTerm = coordinatorTerm(deps, ws)
   const attemptKey = JSON.stringify([key, record ? now : 'uncommitted'])
-  void tryPublishMirror(deps, mirror, text, files, attemptKey).then(({ messageId, copyId }) => {
+  void tryPublishMirror(deps, mirror, text, files, attemptKey).then(({ messageId, copyId, homeChannel }) => {
     const copyFailed = !!copy && !copyId
     if (copyId) inboxes?.setMirror([], copyId, sender)
     if (messageId) {
-      if (record) inboxes?.publishMirrored(key, now, messageId)
+      if (record) inboxes?.publishMirrored(key, now, messageId, homeChannel)
       else {
-        inboxes?.setMirror(entries.map(entry => entry.id), messageId, sender)
+        inboxes?.setMirror(entries.map(entry => entry.id), messageId, sender, homeChannel)
         if (publish && (publish.publish_id !== undefined || requestId) && !inboxes?.publish(key)) {
           const pendingCopy = copyFailed ? { ...mirror, copyOnly: true as const } : undefined
           inboxes?.commit([], { key, result, at: now, mirror: pendingCopy })
@@ -3055,7 +3116,7 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
       }
     }
     if (!inboxes) {
-      deliverNamed(targets, body, { ...meta, ...(messageId && { message_id: messageId }) }, deps)
+      deliverNamed(targets, body, { ...meta, ...(messageId && { message_id: messageId }), ...(homeChannel && { chat_id: homeChannel }) }, deps)
     } else {
       entries.forEach((entry, index) => {
         const pending = inboxes.get(entry.id)
