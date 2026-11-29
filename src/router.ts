@@ -7,11 +7,12 @@
  * and are sent to Discord by the router.
  */
 
+import { configuredCheapDispatch } from './cheap-dispatch.js'
 import { loadEnvFile, gate, checkApprovals, loadAccess, getStateDir } from './access.js'
 import { createDiscordClient, safeAttName, TypingManager } from './discord.js'
 import { SessionManager, ProjectHistory } from './sessions.js'
 import { NameLeases } from './name-leases.js'
-import { createSwarmCoordinator, demoteSwarmMaster, releaseQueuedMasterPost, createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
+import { parseChannelAssignments, recoverCheapDispatch, createSwarmCoordinator, demoteSwarmMaster, releaseQueuedMasterPost, createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
 import { SwarmConfig } from './swarm-config.js'
 import { SwarmJournal } from './swarm-journal.js'
 import { SwarmChannels, type ChannelClientLike, type GuildLike } from './swarm-channels.js'
@@ -175,11 +176,8 @@ const wakeBudget = new WakeBudget({
   premium: parseInt(process.env.DISCORD_WAKE_BUDGET_PREMIUM ?? '30', 10),
 })
 // channelId=session,channelId=session. Owner receives untargeted human posts when the dispatcher is offline.
-const channelOwners = new Map<string, string>()
-for (const pair of (process.env.DISCORD_CHANNEL_OWNERS ?? '').split(',')) {
-  const [id, owner] = pair.split('=').map(s => s.trim())
-  if (id && owner) channelOwners.set(id, owner)
-}
+const channelOwners = new Map(parseChannelAssignments(process.env.DISCORD_CHANNEL_OWNERS))
+const homeChannels = new Map(parseChannelAssignments(process.env.DISCORD_HOME_CHANNELS).map(([channel, name]) => [name, channel]))
 
 function parsePositiveNumber(raw: string | undefined): number | undefined {
   if (!raw?.trim()) return undefined
@@ -241,6 +239,12 @@ async function busGuild(): Promise<Guild> {
 let wsDepsRef: Parameters<typeof createWsHandlers>[0]
 let routeError: string | undefined
 let routeNote: string | undefined
+const cheapDispatch = (() => {
+  try { return configuredCheapDispatch(STATE_DIR, process.env) } catch {
+    process.stderr.write('cheap dispatch: could not open local state, using legacy routing\n')
+    return undefined
+  }
+})()
 const humanMail = new HumanMail()
 const conversations = new Conversations()
 const swarmConfig = SwarmConfig.inStateDir(STATE_DIR)
@@ -326,11 +330,21 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   budget: wakeBudget,
   dispatcher: process.env.DISCORD_DISPATCHER || undefined,
   channelOwners,
+  homeChannels,
   get agentChannels() { return isBusOrSwarmActive() ? agentChannels : undefined },
   get agentChannelOps() { return isBusOrSwarmActive() ? agentChannelOps : undefined },
   staggerMs: parseInt(process.env.DISCORD_ALL_STAGGER_MS ?? '0', 10),
   onRoutingError: (message: string) => { routeError = message },
   onRouteNote: (message: string) => { routeNote = message },
+  cheapDispatch,
+  onAsyncRouteNote: (meta, message) => {
+    if (!meta.chat_id || !meta.message_id) return
+    const id = meta.message_id
+    void client.channels.fetch(meta.chat_id).then(async channel => {
+      if (!channel?.isTextBased() || !('send' in channel)) return
+      await channel.send({ content: message, reply: { messageReference: id }, allowedMentions: { parse: [], repliedUser: false } })
+    }).catch(() => {})
+  },
   humanMail,
   conversations,
   swarmConfig,
@@ -345,6 +359,11 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
     })
   },
 })
+
+if (cheapDispatch) {
+  recoverCheapDispatch(wsDepsRef)
+  setInterval(() => recoverCheapDispatch(wsDepsRef), 5_000).unref()
+}
 
 /** Adapter to bridge Bun's ServerWebSocket to the WsLike interface used by handlers. */
 interface BunServerWebSocket {
@@ -534,7 +553,7 @@ async function handleBusInbound(msg: Message): Promise<void> {
   }
   process.stderr.write(`discord: bus message from ${msg.author.username} -> ${delivered.join(',') || '(no sessions)'}\n`)
   if (delivered.length === 0) {
-    if (routeNote === 'queued_for_master') return
+    if (routeNote === 'queued_for_master' || routeNote === 'dispatching') return
     const hint = routeError ?? routeNote ?? 'not routed: no agent sessions are connected.'
     await msg.reply(hint).catch(() => {})
   } else {
@@ -627,7 +646,10 @@ client.on('error', (err: Error) => {
 })
 
 client.on('messageCreate', msg => {
-  if (msg.author.bot) return
+  if (msg.author.bot) {
+    if (cheapDispatch?.enabled && msg.author.id === client.user?.id) cheapDispatch.remember(msg.channelId, msg.content)
+    return
+  }
   handleInbound(msg).catch((e: unknown) => process.stderr.write(`discord: handleInbound failed: ${e instanceof Error ? e.message : String(e)}\n`))
 })
 

@@ -255,6 +255,7 @@ export type PluginToRouterMessage =
   | WsBusPost
   | { type: 'masterAssign'; requestId: string; msgId: string; owner: string; term: number }
   | { type: 'masterDemote'; requestId: string; swarm: string; alias?: string }
+  | { type: 'dispatchBounce'; requestId?: string; messageId: string }
   | WsDispatch
   | WsListSessions
   | WsRegister
@@ -448,6 +449,7 @@ export interface PublishResult {
 }
 
 type ForwardedGatewayCall =
+  | { op: 'dispatchBounce'; messageId: string }
   | (Omit<WsChannelPost, 'type'> & { op: 'channelPost' })
   | (Omit<WsReply, 'type'> & { op: 'reply' })
   | (Omit<WsFetchMessages, 'type'> & { op: 'fetchMessages' })

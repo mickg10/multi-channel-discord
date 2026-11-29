@@ -1,7 +1,8 @@
 import { describe, test, expect, beforeEach, mock } from 'bun:test'
-import { createWsHandlers, resetBusRateLimit, routeHumanBusMessage } from '../ws.js'
+import { createWsHandlers, parseChannelAssignments, resetBusRateLimit, routeHumanBusMessage } from '../ws.js'
 import { CostClasses, HumanMail, Unread } from '../wake.js'
 import { Subscriptions } from '../subscriptions.js'
+import { SwarmConfig } from '../swarm-config.js'
 import { createHash } from 'node:crypto'
 import { Inboxes, NodeRegistry } from '../nodes.js'
 import type { WsData, WsDeps } from '../ws.js'
@@ -125,6 +126,123 @@ describe('busPost', () => {
     h.message(a as any, JSON.stringify({ type: 'listSessions', requestId: 'r1' }))
     const res = msgs(a).find(x => x.type === 'toolResult')
     expect(JSON.parse(res.data).map((s: any) => s.name)).toEqual(['claude@mac:src', 'agy@nas642:src'])
+  })
+})
+
+describe('busPost home channels', () => {
+  const origin = 'claude@mac:sender'
+  const recipient = 'codex@mac:recipient'
+  const subscriber = 'agy@mac:subscriber'
+
+  function setup(raw?: string, opts: { fail?: 'fetch' | 'post'; swarm?: string; inboxes?: Inboxes } = {}) {
+    const mirrors: string[] = []
+    const fetched: string[] = []
+    const subs = new Subscriptions()
+    subs.add(subscriber, 'home')
+    const d = deps({
+      subs,
+      inboxes: opts.inboxes,
+      homeChannels: new Map(parseChannelAssignments(raw).map(([channel, name]) => [name, channel])),
+      ...(opts.swarm && {
+        swarmConfig: SwarmConfig.fromObject({ swarms: { [opts.swarm]: {} } }),
+        swarmGeneralChannel: swarm => `${swarm}-general`,
+      }),
+      client: { channels: { fetch: async (id: string) => {
+        fetched.push(id)
+        if (id === 'home' && opts.fail === 'fetch') return null
+        return {
+          isTextBased: () => true,
+          send: async () => {
+            if (id === 'home' && opts.fail === 'post') throw new Error('fixture channel unavailable')
+            mirrors.push(id)
+            return { id: 'mid-' + id }
+          },
+        }
+      } } } as unknown as WsDeps['client'],
+    })
+    const h = createWsHandlers(d)
+    function connect(name: string) {
+      const sock = makeWs()
+      h.message(sock, JSON.stringify({ type: 'register', name, projectPath: '/p', instanceId: name, swarm: opts.swarm }))
+      return sock
+    }
+    const sender = connect(origin)
+    const target = connect(recipient)
+    const other = connect(subscriber)
+    async function post(to: string | undefined, requestId = 'post') {
+      h.message(sender, JSON.stringify({ type: 'busPost', text: 'review the release notes', to, requestId, publish_id: requestId }))
+      const deadline = Date.now() + 2500
+      while (!msgs(sender).some(frame => frame.requestId === requestId)) {
+        if (Date.now() > deadline) throw new Error('bus home fixture did not receive a result')
+        await Bun.sleep(1)
+      }
+      return msgs(sender).find(frame => frame.requestId === requestId)
+    }
+    return { sender, target, other, post, mirrors, fetched, h }
+  }
+
+  test('mapped sender mirrors to home and preserves the directed recipient and message reference', async () => {
+    const f = setup(`home=${origin}`, { inboxes: new Inboxes() })
+    expect(JSON.parse((await f.post(recipient)).data).committed).toEqual([recipient])
+    expect(f.mirrors).toEqual(['home'])
+    expect(msgs(f.target).find(frame => frame.type === 'message').meta).toMatchObject({ chat_id: 'home', message_id: 'mid-home' })
+    expect(msgs(f.other).some(frame => frame.type === 'message')).toBe(false)
+  })
+
+  test('an unmapped sender uses general and explicit replies stay in general', async () => {
+    const legacy = setup()
+    await legacy.post(recipient)
+    expect(legacy.mirrors).toEqual(['bus1'])
+
+    sessions = new SessionManager()
+    const mapped = setup(`home=${origin}`)
+    mapped.h.message(mapped.sender, JSON.stringify({ type: 'reply', text: 'explicit', chatId: 'bus1', requestId: 'reply' }))
+    await Bun.sleep(10)
+    expect(mapped.mirrors).toEqual(['bus1'])
+  })
+
+  test('exact wins over globs and the longest matching glob wins', async () => {
+    const exact = setup(`long=claude@mac:send*,home=${origin},short=claude@mac:*`)
+    await exact.post(recipient)
+    expect(exact.mirrors).toEqual(['home'])
+    sessions = new SessionManager()
+    const glob = setup('long=claude@mac:send*,short=claude@mac:*')
+    await glob.post(recipient)
+    expect(glob.mirrors).toEqual(['long'])
+    expect(parseChannelAssignments('home=one, home=two*')).toEqual([['home', 'one'], ['home', 'two*']])
+  })
+
+  test('unmapped non-default sender keeps its swarm general', async () => {
+    const f = setup(undefined, { swarm: 'pilot' })
+    await f.post(recipient)
+    expect(f.mirrors).toEqual(['pilot-general'])
+  })
+
+  for (const fail of ['fetch', 'post'] as const) {
+    test(`failed home ${fail} falls back to general with one delivery`, async () => {
+      const f = setup(`home=${origin}`, { fail, inboxes: new Inboxes() })
+      expect(JSON.parse((await f.post(recipient)).data).committed).toEqual([recipient])
+      expect(f.fetched).toEqual(['home', 'bus1'])
+      expect(f.mirrors).toEqual(['bus1'])
+      const delivered = msgs(f.target).filter(frame => frame.type === 'message')
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0].meta).toMatchObject({ chat_id: 'bus1', message_id: 'mid-bus1' })
+    })
+  }
+
+  test('home preserves passive and all wake audiences from general', async () => {
+    const baseline = setup()
+    const baselineAll = JSON.parse((await baseline.post('all')).data).committed
+    const baselinePassive = JSON.parse((await baseline.post(undefined, 'passive')).data).committed
+    sessions = new SessionManager()
+    const mapped = setup(`home=${origin}`)
+    expect(JSON.parse((await mapped.post('all')).data).committed).toEqual(baselineAll)
+    expect(JSON.parse((await mapped.post(undefined, 'passive')).data).committed).toEqual(baselinePassive)
+    expect(baselineAll.toSorted()).toEqual([subscriber, recipient])
+    expect(baselinePassive).toEqual([])
+    expect(mapped.mirrors).toEqual(['home', 'home'])
+    expect(msgs(mapped.target).filter(frame => frame.type === 'message')).toHaveLength(1)
+    expect(msgs(mapped.other).filter(frame => frame.type === 'message')).toHaveLength(1)
   })
 })
 

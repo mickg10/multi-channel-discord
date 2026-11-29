@@ -1435,6 +1435,15 @@ export async function startPlugin(): Promise<void> {
         },
       },
       {
+        name: 'bus_bounce',
+        description: 'Send a misrouted cheap-dispatch post back to the coordinator once. Use the original message_id.',
+        inputSchema: {
+          type: 'object' as const,
+          properties: { message_id: { type: 'string' } },
+          required: ['message_id'],
+        },
+      },
+      {
         name: 'dispatch',
         description: 'Dispatcher only. Re-deliver a human message to exact sessions. The router sends Mick\'s original text with from_human and question_id set to message_id. Do not paraphrase it with bus_post.',
         inputSchema: {
@@ -1470,7 +1479,7 @@ export async function startPlugin(): Promise<void> {
       },
       {
         name: 'bus_post',
-        description: 'Send a message to another AI agent (or all agents) over the shared Discord agent bus. The message is also shown in the bus channel for the human.',
+        description: 'Send a message to another AI agent (or all agents) over the shared Discord agent bus. With no channel, the Discord mirror goes to your home channel (or #general).',
         inputSchema: {
           type: 'object' as const,
           properties: {
@@ -1752,6 +1761,11 @@ export async function startPlugin(): Promise<void> {
           const inline = inlineFiles(files)
           await sendToolRequest({ type: 'reply', text, ...(chatId && { chatId }), ...(replyTo && { replyTo }), ...(inline.length && { files: inline }) })
           return { content: [{ type: 'text', text: 'Message sent' }] }
+        }
+        case 'bus_bounce': {
+          if (typeof args.message_id !== 'string' || !args.message_id) throw new Error('message_id required')
+          const owner = await sendToolRequest({ type: 'dispatchBounce', messageId: args.message_id })
+          return { content: [{ type: 'text', text: `Bounced to ${owner}` }] }
         }
         case 'dispatch': {
           const messageId = args.message_id as string | undefined
