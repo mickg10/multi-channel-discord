@@ -45,8 +45,10 @@ export interface WsRegister {
   readonly generated?: boolean
   /** Optional role declaration ('master' for master candidates). */
   readonly role?: string
-  /** Optional tmux pane identifier for this seat (own pane or validated DISCORD_WAKE_PANE) for restart lease reclaim. */
+  /** Optional tmux pane identifier (`%N`) for this seat (verified ancestor-walk pane) for restart lease reclaim. */
   readonly wakePane?: string
+  /** Optional tmux server socket path (`#{socket_path}` or `$TMUX` field 1) scoping `wakePane` across multi-server hosts. */
+  readonly tmuxSocket?: string
 }
 
 /** Plugin → Router: rename this session */

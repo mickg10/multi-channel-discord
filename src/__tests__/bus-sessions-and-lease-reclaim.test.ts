@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { NameLeases } from '../name-leases.js'
-import { buildRegisterFrame, formatBusSessionLine, registerWakePane } from '../plugin.js'
+import {
+  buildRegisterFrame,
+  detectSwarmAndPaneSync,
+  formatBusSessionLine,
+  parseTmuxPanes,
+  registerWakePane,
+  registerWakeSocket,
+} from '../plugin.js'
 import { ProjectHistory, SessionManager } from '../sessions.js'
 import { SwarmConfig } from '../swarm-config.js'
 import { SwarmJournal } from '../swarm-journal.js'
@@ -18,6 +25,9 @@ function tempDir(): string {
 afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true })
 })
+
+const SOCK_A = '/tmp/tmux-1000/default'
+const SOCK_B = '/tmp/tmux-1000/alt'
 
 interface Peer {
   ws: WsLike
@@ -132,187 +142,237 @@ describe('Fix 1: bus_sessions renders (master, term N)', () => {
   })
 })
 
-describe('Fix 2: config-gated restart lease reclaim on same host, %N wakePane, and agent kind', () => {
-  test('NameLeases enforces /^%\\d+$/ pane IDs, persists wakePane/agent, and gates reclaim on allowPaneReclaim', () => {
+describe('Fix 2: config-gated restart lease reclaim on (host, tmuxSocket, %pane, agent)', () => {
+  test('NameLeases enforces /^%\\d+$/ pane IDs + socket path, persists fields, and gates reclaim on allowPaneReclaim', () => {
     const dir = tempDir()
     let clock = 1_000_000
     const leases = NameLeases.inStateDir(dir, 600_000, () => clock)
-    leases.touch('claude@mac:test1/src', 'pid-1', 'mac', '%42', 'claude')
-    // Symbolic pane targets are ignored and never stored
-    leases.touch('codex@mac:test1/src', 'pid-sym', 'mac', '=test1:=codex', 'codex')
+    leases.touch('claude@mac:test1/src', 'pid-1', 'mac', '%42', 'claude', SOCK_A)
+    // Symbolic pane targets and non-absolute sockets are ignored and never stored
+    leases.touch('codex@mac:test1/src', 'pid-sym', 'mac', '=test1:=codex', 'codex', 'relative/sock')
     expect(leases.get('codex@mac:test1/src')?.wakePane).toBeUndefined()
+    expect(leases.get('codex@mac:test1/src')?.tmuxSocket).toBeUndefined()
 
-    // Reload from disk preserves host, %N wakePane, agent
+    // Reload from disk preserves host, tmuxSocket, %N wakePane, agent
     const reloaded = NameLeases.inStateDir(dir, 600_000, () => clock)
     expect(reloaded.get('claude@mac:test1/src')).toEqual({
-      instanceId: 'pid-1', host: 'mac', wakePane: '%42', agent: 'claude', lastSeen: clock,
+      instanceId: 'pid-1', host: 'mac', wakePane: '%42', tmuxSocket: SOCK_A, agent: 'claude', lastSeen: clock,
     })
 
     // Disabled (no-config): different instanceId is still held
     expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', false)).toBe(true)
-    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: false, wakePane: '%42', agent: 'claude' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, {
+      allowPaneReclaim: false, wakePane: '%42', tmuxSocket: SOCK_A, agent: 'claude',
+    })).toBe(true)
 
-    // Enabled (config present): same (host, %N wakePane, agent) reclaims
-    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '%42', agent: 'claude' })).toBe(false)
+    // Enabled (config present): exact (host, tmuxSocket, %N wakePane, agent) reclaims
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, {
+      allowPaneReclaim: true, wakePane: '%42', tmuxSocket: SOCK_A, agent: 'claude',
+    })).toBe(false)
 
-    // Any mismatch, symbolic pane, or missing field still blocks
-    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '%99', agent: 'claude' })).toBe(true)
-    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '=test1:=claude', agent: 'claude' })).toBe(true)
-    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '%42', agent: 'codex' })).toBe(true)
-    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'nas642', true, { allowPaneReclaim: true, wakePane: '%42', agent: 'claude' })).toBe(true)
-    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: undefined, agent: 'claude' })).toBe(true)
-    expect(reloaded.heldByAnother('claude@mac:test1/src', undefined, 'mac', true, { allowPaneReclaim: true, wakePane: '%42', agent: 'claude' })).toBe(true)
+    // Any mismatch (different socket, pane, agent, host, or missing socket/pane/instanceId) blocks
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '%42', tmuxSocket: SOCK_B, agent: 'claude' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '%42', tmuxSocket: undefined, agent: 'claude' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '%99', tmuxSocket: SOCK_A, agent: 'claude' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '=test1:=claude', tmuxSocket: SOCK_A, agent: 'claude' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: '%42', tmuxSocket: SOCK_A, agent: 'codex' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'nas642', true, { allowPaneReclaim: true, wakePane: '%42', tmuxSocket: SOCK_A, agent: 'claude' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', 'pid-2', 'mac', true, { allowPaneReclaim: true, wakePane: undefined, tmuxSocket: SOCK_A, agent: 'claude' })).toBe(true)
+    expect(reloaded.heldByAnother('claude@mac:test1/src', undefined, 'mac', true, { allowPaneReclaim: true, wakePane: '%42', tmuxSocket: SOCK_A, agent: 'claude' })).toBe(true)
   })
 
-  test('with config: same %N pane reclaims; kill-window + new-window (%43 -> %44) and symbolic names do NOT reclaim', () => {
+  test('with config: same (socket, %pane) reclaims; different tmux socket with same %pane, kill-window (%43 -> %44), and symbolic names do NOT reclaim', () => {
     const dir = tempDir()
     const cfg = SwarmConfig.fromObject({
       swarms: {
         test1: {
-          candidates: [{ alias: 'claude@mac:test1/src', priority: 1 }],
+          candidates: [{ alias: 'claude@nas642:test1/src', priority: 1 }],
         },
       },
     })
     const r = makeRouter(dir, { swarmConfig: cfg, withCoordinator: true })
 
-    // 1. Candidate connects in %43, refreshLeases preserves wakePane+agent, then disconnects
+    // 1. Candidate connects on nas642 server A (%43), refreshLeases preserves socket+pane+agent, then disconnects
     const c1 = r.connect({
-      name: 'claude@mac:src', generated: true, swarm: 'test1',
-      agent: 'claude', host: 'mac', instanceId: 'pid-1', wakePane: '%43', role: 'master',
+      name: 'claude@nas642:src', generated: true, swarm: 'test1',
+      agent: 'claude', host: 'nas642', instanceId: 'pid-1', wakePane: '%43', tmuxSocket: SOCK_A, role: 'master',
     })
-    expect(c1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:test1/src', swarm: 'test1' })
+    expect(c1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@nas642:test1/src', swarm: 'test1' })
     r.sessions.refreshLeases()
-    expect(r.leases.get('claude@mac:test1/src')).toMatchObject({ host: 'mac', wakePane: '%43', agent: 'claude' })
+    expect(r.leases.get('claude@nas642:test1/src')).toMatchObject({ host: 'nas642', tmuxSocket: SOCK_A, wakePane: '%43', agent: 'claude' })
 
-    // While c1 is still LIVE, even same host+%43+kind cannot steal it
+    // While c1 is still LIVE, even same host+socket+%43+kind cannot steal it
     const whileLive = r.connect({
-      name: 'claude@mac:src', generated: true, swarm: 'test1',
-      agent: 'claude', host: 'mac', instanceId: 'pid-live-clash', wakePane: '%43', role: 'master',
+      name: 'claude@nas642:src', generated: true, swarm: 'test1',
+      agent: 'claude', host: 'nas642', instanceId: 'pid-live-clash', wakePane: '%43', tmuxSocket: SOCK_A, role: 'master',
     })
     expect(whileLive.frames.at(-1)).toEqual({ type: 'error', message: 'register rejected: protected_alias' })
 
-    // c1 goes offline
     c1.close()
 
-    // kill-window + new-window changes pane ID (%43 -> %44): MUST NOT reclaim!
+    // Different tmux server socket on the same host handing out the SAME %43 MUST NOT reclaim!
+    const otherSocket = r.connect({
+      name: 'claude@nas642:src', generated: true, swarm: 'test1',
+      agent: 'claude', host: 'nas642', instanceId: 'pid-other-sock', wakePane: '%43', tmuxSocket: SOCK_B, role: 'master',
+    })
+    expect(otherSocket.frames.at(-1)).toEqual({ type: 'error', message: 'register rejected: protected_alias' })
+
+    // kill-window + new-window changes pane ID (%43 -> %44) on same socket: MUST NOT reclaim!
     const recreatedWindow = r.connect({
-      name: 'claude@mac:src', generated: true, swarm: 'test1',
-      agent: 'claude', host: 'mac', instanceId: 'pid-new-win', wakePane: '%44', role: 'master',
+      name: 'claude@nas642:src', generated: true, swarm: 'test1',
+      agent: 'claude', host: 'nas642', instanceId: 'pid-new-win', wakePane: '%44', tmuxSocket: SOCK_A, role: 'master',
     })
     expect(recreatedWindow.frames.at(-1)).toEqual({ type: 'error', message: 'register rejected: protected_alias' })
 
-    // Different kind in %43 cannot reclaim
+    // Different kind in same socket+%43 cannot reclaim
     const wrongKind = r.connect({
-      name: 'claude@mac:test1/src', swarm: 'test1',
-      agent: 'codex', host: 'mac', instanceId: 'pid-wrong-kind', wakePane: '%43', role: 'master',
+      name: 'claude@nas642:test1/src', swarm: 'test1',
+      agent: 'codex', host: 'nas642', instanceId: 'pid-wrong-kind', wakePane: '%43', tmuxSocket: SOCK_A, role: 'master',
     })
     expect(wrongKind.frames.at(-1)).toEqual({ type: 'error', message: 'register rejected: protected_alias' })
 
-    // Restart in SAME pane (%43) with NEW instanceId reclaims exact name AND keeps candidacy (no warning!)
+    // Restart in SAME (host, socket A, %43, claude) with NEW instanceId reclaims exact name AND keeps candidacy
     const c2 = r.connect({
-      name: 'claude@mac:src', generated: true, swarm: 'test1',
-      agent: 'claude', host: 'mac', instanceId: 'pid-2', wakePane: '%43', role: 'master',
+      name: 'claude@nas642:src', generated: true, swarm: 'test1',
+      agent: 'claude', host: 'nas642', instanceId: 'pid-2', wakePane: '%43', tmuxSocket: SOCK_A, role: 'master',
     })
     const reg2 = c2.frames.at(-1)!
-    expect(reg2).toMatchObject({ type: 'registered', name: 'claude@mac:test1/src', swarm: 'test1' })
+    expect(reg2).toMatchObject({ type: 'registered', name: 'claude@nas642:test1/src', swarm: 'test1' })
     expect(reg2.warning).toBeUndefined()
-    expect(r.leases.get('claude@mac:test1/src')?.instanceId).toBe('pid-2')
+    expect(r.leases.get('claude@nas642:test1/src')?.instanceId).toBe('pid-2')
 
-    // 2. Normal seat: symbolic '=test1:=codex' is rejected (cannot reclaim); %50 -> %51 after kill-window+new-window gets -2; same %50 reclaims
-    const sym1 = r.connect({ name: 'grok@mac:src', generated: true, swarm: 'test1', agent: 'grok', host: 'mac', instanceId: 'g-1', wakePane: '=test1:=grok' })
-    expect(sym1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'grok@mac:test1/src' })
-    expect(r.leases.get('grok@mac:test1/src')?.wakePane).toBeUndefined()
+    // 2. Normal seats across two tmux sockets with identical %50 pane IDs stay isolated
+    const wA1 = r.connect({ name: 'codex@nas642:src', generated: true, swarm: 'test1', agent: 'codex', host: 'nas642', instanceId: 'wa-1', wakePane: '%50', tmuxSocket: SOCK_A })
+    expect(wA1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'codex@nas642:test1/src' })
+    wA1.close()
+    // Different tmux socket B with same %50 gets -2 instead of stealing socket A's lease
+    const wB1 = r.connect({ name: 'codex@nas642:src', generated: true, swarm: 'test1', agent: 'codex', host: 'nas642', instanceId: 'wb-1', wakePane: '%50', tmuxSocket: SOCK_B })
+    expect(wB1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'codex@nas642:test1/src-2' })
+    // Even while wB1 is LIVE on socket B (%50), wA2 on socket A (%50) reclaims socket A's lease cleanly!
+    const wA2 = r.connect({ name: 'codex@nas642:src', generated: true, swarm: 'test1', agent: 'codex', host: 'nas642', instanceId: 'wa-2', wakePane: '%50', tmuxSocket: SOCK_A })
+    expect(wA2.frames.at(-1)).toMatchObject({ type: 'registered', name: 'codex@nas642:test1/src' })
+
+    // Symbolic '=test1:=grok' is rejected (cannot reclaim)
+    const sym1 = r.connect({ name: 'grok@nas642:src', generated: true, swarm: 'test1', agent: 'grok', host: 'nas642', instanceId: 'g-1', wakePane: '=test1:=grok', tmuxSocket: SOCK_A })
+    expect(sym1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'grok@nas642:test1/src' })
+    expect(r.leases.get('grok@nas642:test1/src')?.wakePane).toBeUndefined()
     sym1.close()
-    const sym2 = r.connect({ name: 'grok@mac:src', generated: true, swarm: 'test1', agent: 'grok', host: 'mac', instanceId: 'g-2', wakePane: '=test1:=grok' })
-    expect(sym2.frames.at(-1)).toMatchObject({ type: 'registered', name: 'grok@mac:test1/src-2' })
-
-    const w1 = r.connect({ name: 'codex@mac:src', generated: true, swarm: 'test1', agent: 'codex', host: 'mac', instanceId: 'w-1', wakePane: '%50' })
-    expect(w1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'codex@mac:test1/src' })
-    w1.close()
-    // After kill-window + new-window (%50 -> %51), restarted CLI gets -2 (does NOT match %50)
-    const wNewWin = r.connect({ name: 'codex@mac:src', generated: true, swarm: 'test1', agent: 'codex', host: 'mac', instanceId: 'w-new', wakePane: '%51' })
-    expect(wNewWin.frames.at(-1)).toMatchObject({ type: 'registered', name: 'codex@mac:test1/src-2' })
-    // Same pane %50 reclaims cleanly
-    const wSamePane = r.connect({ name: 'codex@mac:src', generated: true, swarm: 'test1', agent: 'codex', host: 'mac', instanceId: 'w-2', wakePane: '%50' })
-    expect(wSamePane.frames.at(-1)).toMatchObject({ type: 'registered', name: 'codex@mac:test1/src' })
+    const sym2 = r.connect({ name: 'grok@nas642:src', generated: true, swarm: 'test1', agent: 'grok', host: 'nas642', instanceId: 'g-2', wakePane: '=test1:=grok', tmuxSocket: SOCK_A })
+    expect(sym2.frames.at(-1)).toMatchObject({ type: 'registered', name: 'grok@nas642:test1/src-2' })
   })
 
-  test('Blocker 3: same-instance merge updates slot wakePane/agent; live pane occupancy blocks unrelated reclaim except opencode ${parent}-* siblings', () => {
+  test('same-instance merge updates slot socket/pane/agent; live occupancy blocks unrelated reclaim on same socket except opencode ${parent}-* siblings', () => {
     const dir = tempDir()
     const cfg = SwarmConfig.fromObject({
       swarms: { test1: {} },
     })
     const r = makeRouter(dir, { swarmConfig: cfg })
 
-    // 1. Same-instance merge updates slot.wakePane & slot.agent so refreshLeases() and deregisterSession() keep them
+    // 1. Same-instance merge updates slot.wakePane, slot.tmuxSocket & slot.agent
     const sFirst = r.connect({ name: 'claude@mac:merge', swarm: 'test1', host: 'mac', instanceId: 'm-1' })
     expect(sFirst.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:merge' })
     expect(r.leases.get('claude@mac:merge')?.wakePane).toBeUndefined()
-    // Second sibling MCP process from same instance provides verified wakePane & agent
-    const sSibling = r.connect({ name: 'claude@mac:merge', swarm: 'test1', host: 'mac', instanceId: 'm-1', wakePane: '%60', agent: 'claude' })
+    const sSibling = r.connect({ name: 'claude@mac:merge', swarm: 'test1', host: 'mac', instanceId: 'm-1', wakePane: '%60', tmuxSocket: SOCK_A, agent: 'claude' })
     expect(sSibling.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:merge' })
     r.sessions.refreshLeases()
-    expect(r.leases.get('claude@mac:merge')).toMatchObject({ wakePane: '%60', agent: 'claude' })
-    // Deregistering preserves updated wakePane & agent on lease
+    expect(r.leases.get('claude@mac:merge')).toMatchObject({ wakePane: '%60', tmuxSocket: SOCK_A, agent: 'claude' })
     r.sessions.deregisterSession('claude@mac:merge')
-    expect(r.leases.get('claude@mac:merge')).toMatchObject({ wakePane: '%60', agent: 'claude' })
+    expect(r.leases.get('claude@mac:merge')).toMatchObject({ wakePane: '%60', tmuxSocket: SOCK_A, agent: 'claude' })
 
-    // 2. If another UNRELATED live session occupies (mac, %60, claude), reclaim of claude@mac:merge is REFUSED
-    const liveOccupant = r.connect({ name: 'claude@mac:other', swarm: 'test1', host: 'mac', instanceId: 'unrelated-live', wakePane: '%60', agent: 'claude' })
+    // 2. Unrelated live occupant on SAME (mac, SOCK_A, %60, claude) blocks reclaim
+    const liveOccupant = r.connect({ name: 'claude@mac:other', swarm: 'test1', host: 'mac', instanceId: 'unrelated-live', wakePane: '%60', tmuxSocket: SOCK_A, agent: 'claude' })
     expect(liveOccupant.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:other' })
-    const blockedReclaim = r.connect({ name: 'claude@mac:merge', swarm: 'test1', host: 'mac', instanceId: 'm-2', wakePane: '%60', agent: 'claude' })
+    const blockedReclaim = r.connect({ name: 'claude@mac:merge', swarm: 'test1', host: 'mac', instanceId: 'm-2', wakePane: '%60', tmuxSocket: SOCK_A, agent: 'claude' })
     expect(blockedReclaim.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:merge-2' })
     blockedReclaim.close()
     liveOccupant.close()
-    // Once occupant is gone, reclaim succeeds
-    const allowedReclaim = r.connect({ name: 'claude@mac:merge', swarm: 'test1', host: 'mac', instanceId: 'm-3', wakePane: '%60', agent: 'claude' })
+    const allowedReclaim = r.connect({ name: 'claude@mac:merge', swarm: 'test1', host: 'mac', instanceId: 'm-3', wakePane: '%60', tmuxSocket: SOCK_A, agent: 'claude' })
     expect(allowedReclaim.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:merge' })
 
-    // 3. opencode ${parent}-* siblings sharing one pane %70 are excluded from live-occupancy refusal
-    const ocA = r.connect({ name: 'opencode@mac:ws-a', swarm: 'test1', host: 'mac', instanceId: '1234-5001', wakePane: '%70', agent: 'opencode' })
-    const ocB = r.connect({ name: 'opencode@mac:ws-b', swarm: 'test1', host: 'mac', instanceId: '1234-5002', wakePane: '%70', agent: 'opencode' })
+    // 3. opencode ${parent}-* siblings sharing one (socket, %70) are excluded from live-occupancy refusal
+    const ocA = r.connect({ name: 'opencode@mac:ws-a', swarm: 'test1', host: 'mac', instanceId: '1234-5001', wakePane: '%70', tmuxSocket: SOCK_A, agent: 'opencode' })
+    const ocB = r.connect({ name: 'opencode@mac:ws-b', swarm: 'test1', host: 'mac', instanceId: '1234-5002', wakePane: '%70', tmuxSocket: SOCK_A, agent: 'opencode' })
     expect(ocA.frames.at(-1)).toMatchObject({ type: 'registered', name: 'opencode@mac:ws-a' })
     expect(ocB.frames.at(-1)).toMatchObject({ type: 'registered', name: 'opencode@mac:ws-b' })
     ocB.close()
-    // Unrelated opencode parent (9999-*) is STILL refused while 1234-5001 is live in %70
-    const ocForeign = r.connect({ name: 'opencode@mac:ws-b', swarm: 'test1', host: 'mac', instanceId: '9999-6001', wakePane: '%70', agent: 'opencode' })
+    const ocForeign = r.connect({ name: 'opencode@mac:ws-b', swarm: 'test1', host: 'mac', instanceId: '9999-6001', wakePane: '%70', tmuxSocket: SOCK_A, agent: 'opencode' })
     expect(ocForeign.frames.at(-1)).toMatchObject({ type: 'registered', name: 'opencode@mac:ws-b-2' })
     ocForeign.close()
-    // Sibling from SAME parent (1234-5003) CAN reclaim ws-b while 1234-5001 is live in %70
-    const ocSiblingReclaim = r.connect({ name: 'opencode@mac:ws-b', swarm: 'test1', host: 'mac', instanceId: '1234-5003', wakePane: '%70', agent: 'opencode' })
+    const ocSiblingReclaim = r.connect({ name: 'opencode@mac:ws-b', swarm: 'test1', host: 'mac', instanceId: '1234-5003', wakePane: '%70', tmuxSocket: SOCK_A, agent: 'opencode' })
     expect(ocSiblingReclaim.frames.at(-1)).toMatchObject({ type: 'registered', name: 'opencode@mac:ws-b' })
   })
 
-  test('without config (no-config mode): same host+%N pane+kind restart does NOT reclaim and still gets -2', () => {
+  test('without config (no-config mode): same (host, socket, %pane, agent) restart does NOT reclaim and still gets -2', () => {
     const dir = tempDir()
     const r = makeRouter(dir, { swarmConfig: SwarmConfig.absent() })
 
-    const s1 = r.connect({ name: 'claude@mac:src', agent: 'claude', host: 'mac', instanceId: 'pid-1', wakePane: '%42' })
+    const s1 = r.connect({ name: 'claude@mac:src', agent: 'claude', host: 'mac', instanceId: 'pid-1', wakePane: '%42', tmuxSocket: SOCK_A })
     expect(s1.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:src' })
     s1.close()
 
-    const s2 = r.connect({ name: 'claude@mac:src', agent: 'claude', host: 'mac', instanceId: 'pid-2', wakePane: '%42' })
+    const s2 = r.connect({ name: 'claude@mac:src', agent: 'claude', host: 'mac', instanceId: 'pid-2', wakePane: '%42', tmuxSocket: SOCK_A })
     expect(s2.frames.at(-1)).toMatchObject({ type: 'registered', name: 'claude@mac:src-2' })
   })
 
-  test('registerWakePane & buildRegisterFrame accept only verified ancestor-walk %N pane IDs and strip symbolic/env values', () => {
-    expect(registerWakePane({ paneId: '%42', windowId: '@1' })).toBe('%42')
-    expect(registerWakePane(undefined)).toBeUndefined()
-    expect(registerWakePane({ paneId: '=test1:=codex', windowId: '@1' })).toBeUndefined()
+  test('plugin helpers parse #{socket_path}, fall back to $TMUX field 1 only when ancestor pane matched, and validate frame fields', () => {
+    // 4-column list-panes output captures #{socket_path}
+    const panes4 = parseTmuxPanes(`1001 %42 @1 ${SOCK_A}\n2002 %42 @2 ${SOCK_B}\n`)
+    expect(panes4.get('1001')).toEqual({ paneId: '%42', windowId: '@1', socketPath: SOCK_A })
+    expect(panes4.get('2002')).toEqual({ paneId: '%42', windowId: '@2', socketPath: SOCK_B })
 
-    const withPane = JSON.parse(buildRegisterFrame({
-      name: 'claude@mac:src', projectPath: '/src', instanceId: 'p1', agent: 'claude', mode: 'push', wakePane: '%42',
+    // detectSwarmAndPaneSync returns socketPath from #{socket_path}
+    const d1 = detectSwarmAndPaneSync({
+      tmuxBin: 'tmux', startPid: '200', prevPane: undefined, prevRawSwarm: undefined, envSwarm: undefined,
+      envTmux: `${SOCK_B},999,0`,
+      exec: (cmd, args) => {
+        if (cmd === 'tmux' && args[0] === 'list-panes') return `100 %42 @1 ${SOCK_A}\n`
+        if (cmd === 'ps') return '200 100\n100 1\n'
+        return '@1:$1::test1\n'
+      },
+    })
+    expect(d1).toEqual({ ok: true, pane: { paneId: '%42', windowId: '@1', socketPath: SOCK_A }, rawSwarm: 'test1' })
+
+    // Falls back to $TMUX field 1 ONLY when ancestor walk matched and #{socket_path} was absent
+    const d2 = detectSwarmAndPaneSync({
+      tmuxBin: 'tmux', startPid: '200', prevPane: undefined, prevRawSwarm: undefined, envSwarm: undefined,
+      envTmux: `${SOCK_B},999,0`,
+      exec: (cmd, args) => {
+        if (cmd === 'tmux' && args[0] === 'list-panes') return '100 %42 @1\n'
+        if (cmd === 'ps') return '200 100\n100 1\n'
+        return '@1:$1::test1\n'
+      },
+    })
+    expect(d2).toEqual({ ok: true, pane: { paneId: '%42', windowId: '@1', socketPath: SOCK_B }, rawSwarm: 'test1' })
+
+    // Non-tmux process inheriting $TMUX gets pane: undefined (never leaks $TMUX)
+    const d3 = detectSwarmAndPaneSync({
+      tmuxBin: 'tmux', startPid: '999', prevPane: undefined, prevRawSwarm: undefined, envSwarm: undefined,
+      envTmux: `${SOCK_A},123,0`,
+      exec: (cmd, args) => {
+        if (cmd === 'tmux' && args[0] === 'list-panes') return `100 %42 @1 ${SOCK_A}\n`
+        if (cmd === 'ps') return '999 1\n'
+        return '@1:$1::test1\n'
+      },
+    })
+    expect(d3.pane).toBeUndefined()
+    expect(registerWakePane(d3.pane)).toBeUndefined()
+    expect(registerWakeSocket(d3.pane)).toBeUndefined()
+
+    expect(registerWakePane({ paneId: '%42', windowId: '@1', socketPath: SOCK_A })).toBe('%42')
+    expect(registerWakeSocket({ paneId: '%42', windowId: '@1', socketPath: SOCK_A })).toBe(SOCK_A)
+    expect(registerWakeSocket({ paneId: '=bad', windowId: '@1', socketPath: SOCK_A })).toBeUndefined()
+    expect(registerWakeSocket({ paneId: '%42', windowId: '@1', socketPath: 'relative/sock' })).toBeUndefined()
+
+    const withBoth = JSON.parse(buildRegisterFrame({
+      name: 'claude@mac:src', projectPath: '/src', instanceId: 'p1', agent: 'claude', mode: 'push', wakePane: '%42', tmuxSocket: SOCK_A,
     })) as Record<string, unknown>
-    expect(withPane.wakePane).toBe('%42')
+    expect(withBoth.wakePane).toBe('%42')
+    expect(withBoth.tmuxSocket).toBe(SOCK_A)
 
     const withSymbolic = JSON.parse(buildRegisterFrame({
-      name: 'codex@mac:src', projectPath: '/src', instanceId: 'p1', agent: 'codex', mode: 'push', wakePane: '=test1:=codex',
+      name: 'codex@mac:src', projectPath: '/src', instanceId: 'p1', agent: 'codex', mode: 'push', wakePane: '=test1:=codex', tmuxSocket: SOCK_A,
     })) as Record<string, unknown>
     expect('wakePane' in withSymbolic).toBe(false)
-
-    const withoutPane = JSON.parse(buildRegisterFrame({
-      name: 'claude@mac:src', projectPath: '/src', instanceId: 'p1', agent: 'claude', mode: 'push',
-    })) as Record<string, unknown>
-    expect('wakePane' in withoutPane).toBe(false)
+    expect('tmuxSocket' in withSymbolic).toBe(false)
   })
 })

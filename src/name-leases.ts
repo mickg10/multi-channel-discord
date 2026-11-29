@@ -23,11 +23,14 @@ import { isBusAlias } from './bus-alias.js'
 export const NAME_LEASE_MS = 10 * 60_000
 /** Canonical tmux pane ID format required for pane-based lease reclaim (never symbolic names). */
 export const WAKE_PANE_ID_RE = /^%\d+$/
+/** Canonical tmux server socket path format scoping `%N` pane IDs on multi-socket hosts. */
+export const WAKE_SOCKET_RE = /^\/[^\x00-\x1f\x7f]{1,255}$/
 
 export interface NameLease {
   readonly instanceId: string
   readonly host?: string
   readonly wakePane?: string
+  readonly tmuxSocket?: string
   readonly agent?: string
   /** Epoch milliseconds of the last time the router saw the holder connected. */
   readonly lastSeen: number
@@ -37,6 +40,7 @@ export interface LeaseReclaimContext {
   /** Only enabled when multi-swarm config is active; no-config behaviour is unchanged. */
   readonly allowPaneReclaim?: boolean
   readonly wakePane?: string
+  readonly tmuxSocket?: string
   readonly agent?: string
 }
 
@@ -59,11 +63,13 @@ export class NameLeases {
             typeof lease.lastSeen === 'number') {
           const host = typeof lease.host === 'string' && lease.host.length > 0 ? lease.host : undefined
           const wakePane = typeof lease.wakePane === 'string' && WAKE_PANE_ID_RE.test(lease.wakePane) ? lease.wakePane : undefined
+          const tmuxSocket = typeof lease.tmuxSocket === 'string' && WAKE_SOCKET_RE.test(lease.tmuxSocket) ? lease.tmuxSocket : undefined
           const agent = typeof lease.agent === 'string' && lease.agent.length > 0 ? lease.agent.toLowerCase() : undefined
           this.leases.set(name, {
             instanceId: lease.instanceId,
             ...(host !== undefined && { host }),
             ...(wakePane !== undefined && { wakePane }),
+            ...(tmuxSocket !== undefined && { tmuxSocket }),
             ...(agent !== undefined && { agent }),
             lastSeen: lease.lastSeen,
           })
@@ -78,16 +84,16 @@ export class NameLeases {
   }
 
   /** `instanceId` (optionally scoped by `host`) holds `name` from now on. An instance holds one name, so its other leases end. */
-  touch(name: string, instanceId: string, host?: string, wakePane?: string, agent?: string): void {
-    this.hold(name, instanceId, host, wakePane, agent)
+  touch(name: string, instanceId: string, host?: string, wakePane?: string, agent?: string, tmuxSocket?: string): void {
+    this.hold(name, instanceId, host, wakePane, agent, tmuxSocket)
     this.save()
   }
 
   /** Several holders seen at once (the periodic refresh); the file is written once. */
-  touchAll(holders: Iterable<readonly [name: string, instanceId: string, host?: string, wakePane?: string, agent?: string]>): void {
+  touchAll(holders: Iterable<readonly [name: string, instanceId: string, host?: string, wakePane?: string, agent?: string, tmuxSocket?: string]>): void {
     let any = false
-    for (const [name, instanceId, host, wakePane, agent] of holders) {
-      this.hold(name, instanceId, host, wakePane, agent)
+    for (const [name, instanceId, host, wakePane, agent, tmuxSocket] of holders) {
+      this.hold(name, instanceId, host, wakePane, agent, tmuxSocket)
       any = true
     }
     if (any) this.save()
@@ -96,8 +102,8 @@ export class NameLeases {
   /** Whether `name` is leased to an instance other than `(host, instanceId)` that was seen within the lease time.
    *  A pre-PR1 row without `host` matches any host (§10.3).
    *  When `strictUnidentified` is true (swarm config active), callers without `instanceId` cannot steal a leased name.
-   *  When `reclaim.allowPaneReclaim` is true (config active) and `(host, wakePane, agent)` all match the lease,
-   *  a restarted process in the same pane reclaims the offline seat's name. */
+   *  When `reclaim.allowPaneReclaim` is true (config active) and `(host, tmuxSocket, wakePane, agent)` all match the lease,
+   *  a restarted process in the same tmux server pane reclaims the offline seat's name. */
   heldByAnother(
     name: string,
     instanceId: string | undefined,
@@ -109,7 +115,7 @@ export class NameLeases {
     if (!lease || this.now() - lease.lastSeen >= this.ttlMs) return false
     if (!instanceId) return strictUnidentified
     if (this.sameHolder(lease, instanceId, host)) return false
-    if (reclaim?.allowPaneReclaim && this.samePaneSeat(lease, host, reclaim.wakePane, reclaim.agent)) return false
+    if (reclaim?.allowPaneReclaim && this.samePaneSeat(lease, host, reclaim.wakePane, reclaim.agent, reclaim.tmuxSocket)) return false
     return true
   }
 
@@ -138,23 +144,26 @@ export class NameLeases {
     return !lease.host || !host || lease.host === host
   }
 
-  private samePaneSeat(lease: NameLease, host?: string, wakePane?: string, agent?: string): boolean {
+  private samePaneSeat(lease: NameLease, host?: string, wakePane?: string, agent?: string, tmuxSocket?: string): boolean {
     if (!lease.host || !host || lease.host !== host) return false
+    if (!lease.tmuxSocket || !tmuxSocket || !WAKE_SOCKET_RE.test(lease.tmuxSocket) || !WAKE_SOCKET_RE.test(tmuxSocket) || lease.tmuxSocket !== tmuxSocket) return false
     if (!lease.wakePane || !wakePane || !WAKE_PANE_ID_RE.test(lease.wakePane) || !WAKE_PANE_ID_RE.test(wakePane) || lease.wakePane !== wakePane) return false
     if (!lease.agent || !agent || lease.agent !== agent.toLowerCase()) return false
     return true
   }
 
-  private hold(name: string, instanceId: string, host?: string, wakePane?: string, agent?: string): void {
+  private hold(name: string, instanceId: string, host?: string, wakePane?: string, agent?: string, tmuxSocket?: string): void {
     for (const [held, lease] of this.leases) {
       if (this.sameHolder(lease, instanceId, host) && held !== name) this.leases.delete(held)
     }
     const normPane = wakePane && WAKE_PANE_ID_RE.test(wakePane) ? wakePane : undefined
+    const normSocket = tmuxSocket && WAKE_SOCKET_RE.test(tmuxSocket) ? tmuxSocket : undefined
     const normAgent = agent ? agent.toLowerCase() : undefined
     this.leases.set(name, {
       instanceId,
       ...(host !== undefined && { host }),
       ...(normPane !== undefined && { wakePane: normPane }),
+      ...(normSocket !== undefined && { tmuxSocket: normSocket }),
       ...(normAgent !== undefined && { agent: normAgent }),
       lastSeen: this.now(),
     })

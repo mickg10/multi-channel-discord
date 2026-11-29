@@ -129,6 +129,7 @@ export interface ConnectToRouterOptions {
   readonly generated?: boolean
   readonly role?: string
   readonly wakePane?: string
+  readonly tmuxSocket?: string
   readonly onRenamed?: (name: string) => void
   readonly onMessage?: (content: string, meta: ChannelMeta) => void
   readonly pendingRequests?: Map<string, PendingRequest>
@@ -161,10 +162,18 @@ function clientInstanceId(agentKind = process.env.DISCORD_AGENT || 'claude'): st
 }
 
 export const TMUX_PANE_ID_RE = /^%\d+$/
+export const TMUX_SOCKET_PATH_RE = /^\/[^\x00-\x1f\x7f]{1,255}$/
 
 /** Only verified ancestor-walk tmux pane IDs (`%N`) are sent on register for lease reclaim; never env vars. */
 export function registerWakePane(ownPane?: TmuxPaneInfo): string | undefined {
   return ownPane && TMUX_PANE_ID_RE.test(ownPane.paneId) ? ownPane.paneId : undefined
+}
+
+/** Only verified ancestor-walk tmux server socket paths are sent on register alongside `wakePane`. */
+export function registerWakeSocket(ownPane?: TmuxPaneInfo): string | undefined {
+  return registerWakePane(ownPane) && ownPane?.socketPath && TMUX_SOCKET_PATH_RE.test(ownPane.socketPath)
+    ? ownPane.socketPath
+    : undefined
 }
 
 export function buildRegisterFrame(opts: {
@@ -183,8 +192,10 @@ export function buildRegisterFrame(opts: {
   generated?: boolean
   role?: string
   wakePane?: string
+  tmuxSocket?: string
 }): string {
   const validPane = opts.wakePane && TMUX_PANE_ID_RE.test(opts.wakePane) ? opts.wakePane : undefined
+  const validSocket = validPane && opts.tmuxSocket && TMUX_SOCKET_PATH_RE.test(opts.tmuxSocket) ? opts.tmuxSocket : undefined
   return JSON.stringify({
     type: 'register',
     name: opts.name,
@@ -202,6 +213,7 @@ export function buildRegisterFrame(opts: {
     ...(opts.generated && { generated: true }),
     ...(opts.role && { role: opts.role }),
     ...(validPane && { wakePane: validPane }),
+    ...(validSocket && { tmuxSocket: validSocket }),
   })
 }
 
@@ -258,6 +270,7 @@ export async function connectToRouter(opts: ConnectToRouterOptions): Promise<Con
         generated: opts.generated,
         role: opts.role,
         wakePane: opts.wakePane,
+        tmuxSocket: opts.tmuxSocket,
       }))
     }
 
@@ -380,14 +393,22 @@ async function getProjectDir(): Promise<string> {
 export interface TmuxPaneInfo {
   readonly paneId: string
   readonly windowId: string
+  readonly socketPath?: string
 }
 
-/** Parse `tmux list-panes -a -F '#{pane_pid} #{pane_id} #{window_id}'` output into a pid -> pane map. */
+/** Parse `tmux list-panes -a -F '#{pane_pid} #{pane_id} #{window_id} #{socket_path}'` output into a pid -> pane map. */
 export function parseTmuxPanes(output: string): Map<string, TmuxPaneInfo> {
   const panes = new Map<string, TmuxPaneInfo>()
   for (const line of output.split('\n')) {
-    const [pid, paneId, windowId] = line.trim().split(/\s+/)
-    if (pid && paneId && windowId) panes.set(pid, { paneId, windowId })
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const m = /^(\S+)\s+(\S+)\s+(\S+)(?:\s+(.+))?$/.exec(trimmed)
+    if (!m) continue
+    const [, pid, paneId, windowId, rawSocket] = m
+    const socketPath = rawSocket?.trim()
+    if (pid && paneId && windowId) {
+      panes.set(pid, socketPath && TMUX_SOCKET_PATH_RE.test(socketPath) ? { paneId, windowId, socketPath } : { paneId, windowId })
+    }
   }
   return panes
 }
@@ -582,11 +603,12 @@ export function detectSwarmAndPaneSync(opts: {
   readonly prevPane: TmuxPaneInfo | undefined
   readonly prevRawSwarm: string | undefined
   readonly envSwarm: string | undefined
+  readonly envTmux?: string
   readonly exec: ExecTextFn
 }): DetectSwarmResult {
   let panesOut: string
   try {
-    panesOut = opts.exec(opts.tmuxBin, ['list-panes', '-a', '-F', '#{pane_pid} #{pane_id} #{window_id}'])
+    panesOut = opts.exec(opts.tmuxBin, ['list-panes', '-a', '-F', '#{pane_pid} #{pane_id} #{window_id} #{socket_path}'])
   } catch (err: unknown) {
     if (isTmuxNoServerError(err)) return { ok: true, pane: undefined, rawSwarm: opts.envSwarm }
     if (opts.prevPane !== undefined) return { ok: false, pane: opts.prevPane, rawSwarm: opts.prevRawSwarm }
@@ -601,8 +623,13 @@ export function detectSwarmAndPaneSync(opts: {
     return { ok: false, pane: opts.prevPane, rawSwarm: opts.prevRawSwarm }
   }
   const ppids = parsePsPpidTable(psOut)
-  const pane = findAncestorTmuxPane(opts.startPid, ppids, panes)
-  if (!pane) return { ok: true, pane: undefined, rawSwarm: opts.envSwarm }
+  const rawPane = findAncestorTmuxPane(opts.startPid, ppids, panes)
+  if (!rawPane) return { ok: true, pane: undefined, rawSwarm: opts.envSwarm }
+  // Fallback to $TMUX field 1 only when ancestor walk verified this process is in tmux and #{socket_path} was absent.
+  const fallbackSocket = !rawPane.socketPath ? opts.envTmux?.split(',')[0]?.trim() : undefined
+  const pane: TmuxPaneInfo = fallbackSocket && TMUX_SOCKET_PATH_RE.test(fallbackSocket)
+    ? { ...rawPane, socketPath: fallbackSocket }
+    : rawPane
   try {
     const winOut = opts.exec(opts.tmuxBin, ['list-windows', '-a', '-F', '#{window_id}:#{session_id}:#{session_group}:#{session_name}'])
     const raw = resolveRawSwarmFromWindows(pane.windowId, winOut)
@@ -817,6 +844,7 @@ export async function startPlugin(): Promise<void> {
       prevPane: ownPane,
       prevRawSwarm: lastRawSwarm,
       envSwarm: process.env.SWARM_ID?.trim() || undefined,
+      envTmux: process.env.TMUX,
       exec: (cmd, args) => execFileSync(cmd, [...args], { stdio: ['ignore', 'pipe', 'pipe'] }).toString(),
     })
   }
@@ -1226,6 +1254,7 @@ export async function startPlugin(): Promise<void> {
       generated: isGenerated,
       role,
       wakePane: registerWakePane(ownPane),
+      tmuxSocket: registerWakeSocket(ownPane),
     }))
   }
 
@@ -1270,6 +1299,7 @@ export async function startPlugin(): Promise<void> {
         generated: isGenerated,
         role,
         wakePane: registerWakePane(ownPane),
+        tmuxSocket: registerWakeSocket(ownPane),
         ...((retired || activeExplicit.name) ? { takeover: false, reclaimOnly: retired } : assigned ? { takeover: false } : configuredName && { takeover: true }),
         onRenamed: name => { currentName = name },
         onMessage,
