@@ -119,7 +119,8 @@ export function formatInboxLine(m: { content: string; meta: { [key: string]: str
     m.meta.question_id ? `question_id=${m.meta.question_id}` : '',
     m.meta.in_reply_to ? `in_reply_to=${m.meta.in_reply_to}` : '',
   ].filter(Boolean).join(' ')
-  return `[${m.meta.ts ?? m.at}] (${where}) from ${from}${ids ? ` ${ids}` : ''}:\n${m.content}`
+  const dispatch = m.meta.dispatch_reason ? `\nDispatch (${m.meta.dispatch_rule}): ${m.meta.dispatch_reason}` : ''
+  return `[${m.meta.ts ?? m.at}] (${where}) from ${from}${ids ? ` ${ids}` : ''}:${dispatch}\n${m.content}`
 }
 
 /** Last time a session posted. Separate from "connected" and from inbox depth. */
