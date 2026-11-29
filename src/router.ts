@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { configuredCheapDispatch } from './cheap-dispatch.js'
 /**
  * Router — Discord bot + WS server + multi-session coordinator.
  *
@@ -11,7 +12,7 @@ import { loadEnvFile, gate, checkApprovals, loadAccess, getStateDir } from './ac
 import { createDiscordClient, safeAttName, TypingManager } from './discord.js'
 import { SessionManager, ProjectHistory } from './sessions.js'
 import { NameLeases } from './name-leases.js'
-import { createSwarmCoordinator, demoteSwarmMaster, releaseQueuedMasterPost, createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
+import { recoverCheapDispatch, createSwarmCoordinator, demoteSwarmMaster, releaseQueuedMasterPost, createWsHandlers, handlePermissionButton, routeHumanBusMessage, channelSubscribers, directChannelOwner, onlineBusAgent, inboxError, deliver as deliverFn, applySwarmConfigReload, knownSwarm, sendRulesForSwarm, flushHeldPermissionsForSwarm, killSession } from './ws.js'
 import { SwarmConfig } from './swarm-config.js'
 import { SwarmJournal } from './swarm-journal.js'
 import { SwarmChannels, type ChannelClientLike, type GuildLike } from './swarm-channels.js'
@@ -241,6 +242,12 @@ async function busGuild(): Promise<Guild> {
 let wsDepsRef: Parameters<typeof createWsHandlers>[0]
 let routeError: string | undefined
 let routeNote: string | undefined
+const cheapDispatch = (() => {
+  try { return configuredCheapDispatch(STATE_DIR, process.env) } catch {
+    process.stderr.write('cheap dispatch: could not open local state, using legacy routing\n')
+    return undefined
+  }
+})()
 const humanMail = new HumanMail()
 const conversations = new Conversations()
 const swarmConfig = SwarmConfig.inStateDir(STATE_DIR)
@@ -331,6 +338,15 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   staggerMs: parseInt(process.env.DISCORD_ALL_STAGGER_MS ?? '0', 10),
   onRoutingError: (message: string) => { routeError = message },
   onRouteNote: (message: string) => { routeNote = message },
+  cheapDispatch,
+  onAsyncRouteNote: (meta, message) => {
+    if (!meta.chat_id || !meta.message_id) return
+    const id = meta.message_id
+    void client.channels.fetch(meta.chat_id).then(async channel => {
+      if (!channel?.isTextBased() || !('send' in channel)) return
+      await channel.send({ content: message, reply: { messageReference: id }, allowedMentions: { parse: [], repliedUser: false } })
+    }).catch(() => {})
+  },
   humanMail,
   conversations,
   swarmConfig,
@@ -345,6 +361,11 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
     })
   },
 })
+
+if (cheapDispatch) {
+  recoverCheapDispatch(wsDepsRef)
+  setInterval(() => recoverCheapDispatch(wsDepsRef), 5_000).unref()
+}
 
 /** Adapter to bridge Bun's ServerWebSocket to the WsLike interface used by handlers. */
 interface BunServerWebSocket {
@@ -627,7 +648,10 @@ client.on('error', (err: Error) => {
 })
 
 client.on('messageCreate', msg => {
-  if (msg.author.bot) return
+  if (msg.author.bot) {
+    if (cheapDispatch?.enabled && msg.author.id === client.user?.id) cheapDispatch.remember(msg.channelId, msg.content)
+    return
+  }
   handleInbound(msg).catch((e: unknown) => process.stderr.write(`discord: handleInbound failed: ${e instanceof Error ? e.message : String(e)}\n`))
 })
 

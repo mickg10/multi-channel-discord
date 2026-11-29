@@ -37,6 +37,7 @@ interface PublishRecord {
   readonly at: number
   readonly mirror?: PublishMirror
   readonly durable?: true
+  readonly holder?: string
 }
 
 interface CompactionLimits { records: number; bytes: number }
