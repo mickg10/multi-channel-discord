@@ -9,7 +9,7 @@ import {
 import { Inboxes } from '../inboxes.js'
 import { SessionManager, ProjectHistory } from '../sessions.js'
 import type { ChannelMeta } from '../types.js'
-import { formatInboxLine } from '../wake.js'
+import { formatInboxLine, HumanMail } from '../wake.js'
 import { createWsHandlers, recoverCheapDispatch, routeHumanBusMessage, type WsDeps, type WsLike } from '../ws.js'
 
 const chosen = 'codex@mac'
@@ -172,11 +172,12 @@ test('crash between persist and deliver recovers text exactly once after restart
   const f = fixture()
   f.dispatch!.begin({ id: 'post', text: body, meta, swarm: 'default' })
   const reopened = configuredCheapDispatch(f.dir, { DISCORD_CHEAP_DISPATCH: '0' })!
-  const boot = { ...f.deps, cheapDispatch: reopened, inboxes: Inboxes.inStateDir(f.dir) }
+  const boot = { ...f.deps, cheapDispatch: reopened, inboxes: Inboxes.inStateDir(f.dir), humanMail: new HumanMail() }
   expect(reopened.enabled).toBe(false)
   recoverCheapDispatch(boot)
   recoverCheapDispatch(boot)
   expect(boot.inboxes.list(defaultOwner).map(entry => entry.content)).toEqual([body])
+  expect(boot.humanMail.get('post', 'default')?.content).toBe(body)
   expect(reopened.unresolved()).toHaveLength(0)
   expect(existsSync(join(f.dir, 'cheap-dispatch-pending.json'))).toBe(false)
 })

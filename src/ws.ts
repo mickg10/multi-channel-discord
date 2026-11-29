@@ -3277,6 +3277,7 @@ export function recoverCheapDispatch(deps: Readonly<WsDeps>): void {
   if (!dispatch) return
   for (const job of dispatch.unresolved()) {
     if (dispatch.inFlight.has(job.id)) continue
+    deps.humanMail?.remember(job.text, job.meta, job.swarm)
     try { deliverCheapDispatch(deps, job, dispatch.model.fallback(dispatchFallback(deps, job), 'recovery')) } catch {
       process.stderr.write('cheap dispatch: pending recovery will retry\n')
     }
