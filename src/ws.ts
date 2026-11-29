@@ -1,3 +1,4 @@
+import { redactDispatchText, type CheapDispatch, type DispatchMail, type DispatchResult } from './cheap-dispatch.js'
 import { SwarmCoordinator } from './swarm-coordinator.js'
 import { MasterPosts } from './master-posts.js'
 import { PING_MS, SILENCE_MS } from './keepalive.js'
@@ -21,6 +22,7 @@ import { lifecycleLine, type LifecycleFields } from './lifecycle.js'
 
 import type { WsMcpOp, PluginToRouterMessage, WsRegistered, WsRenamed, WsError, WsToolResult, WsPermissionVerdict, WsAskUser, WsRegisterSkills, ChannelMeta } from './types.js'
 import type { SessionManager, ProjectHistory } from './sessions.js'
+import { WAKE_PANE_ID_RE, type LeaseReclaimContext } from './name-leases.js'
 import type { ChannelOwner, Subscriptions } from './subscriptions.js'
 import type { NodeRegistry, Claims } from './nodes.js'
 import { agentChannelTopic, type AgentChannelOps, type AgentChannelRegistration, type AgentChannels } from './agent-channels.js'
@@ -143,12 +145,15 @@ export interface WsDeps {
   readonly dispatcher?: string
   /** Channel id → owner session. Used when the dispatcher is offline. */
   readonly channelOwners?: ReadonlyMap<string, string>
+  readonly homeChannels?: ReadonlyMap<string, string>
   /** Delay before premium/standard sessions are woken on an explicit @all. 0 = same turn, cheap first. */
   readonly staggerMs?: number
   /** Clarification for the human when a name was ambiguous or not exact. */
   onRoutingError?: (message: string) => void
   /** Who an untargeted human post woke, or why it woke nobody. */
   onRouteNote?: (message: string) => void
+  readonly onAsyncRouteNote?: (meta: ChannelMeta, message: string) => void
+  readonly cheapDispatch?: CheapDispatch
   /** Original human posts, so the dispatcher can re-deliver one by message id. */
   readonly humanMail?: HumanMail
   /** conversationId from register. Survives disconnect so a held approval keeps its owner. */
@@ -678,14 +683,23 @@ function inboxSwarmFor(deps: Readonly<WsDeps>, name: string): string | undefined
   return knownSwarm(deps, name) ?? DEFAULT_SWARM
 }
 
-export function deliver(deps: Readonly<WsDeps>, name: string, text: string, meta: ChannelMeta, target?: Target): boolean {
-  const stamped = target ? { ...meta, conversation_id: target.conv } : admission(deps, name, meta)
+export function deliver(deps: Readonly<WsDeps>, name: string, text: string, meta: ChannelMeta, target?: Target,
+  durableRoute?: { key: string; swarm: string; holder?: string }): boolean {
+  if (durableRoute && deps.inboxes?.publish(durableRoute.key)) return true
+  const stamped = target ? { ...meta, conversation_id: target.conv } : admission(deps, name, meta) ?? (durableRoute && meta)
   if (!stamped) return false
   if (!deps.inboxes) return deps.sessions.routeToSession(name, text, stamped)
-  const entrySwarm = inboxSwarmFor(deps, name)
-  const [entry] = deps.inboxes.commit([{ name, content: text, meta: stamped, ...(target && { target }), ...(entrySwarm && { swarm: entrySwarm }) }])
+  const entrySwarm = durableRoute?.swarm ?? inboxSwarmFor(deps, name)
+  const publish = durableRoute && {
+    key: durableRoute.key,
+    result: { publish_id: durableRoute.key, committed: [name] },
+    at: Date.now(), durable: true as const, holder: durableRoute.holder,
+  }
+  const [entry] = deps.inboxes.commit(
+    [{ name, content: text, meta: stamped, ...(target && { target }), ...(entrySwarm && { swarm: entrySwarm }) }], publish,
+  )
   logCommit(deps, name, entry!)
-  transport(deps, name, entry!)
+  try { transport(deps, name, entry!) } catch (err) { if (!durableRoute) throw err }
   return true
 }
 
@@ -1131,6 +1145,7 @@ const GATEWAY_TOOL_HANDLERS = {
   channelPost: 'channelPost',
   reply: 'reply',
   fetchMessages: 'fetchMessages',
+  dispatchBounce: 'dispatchBounce',
   busSessions: 'listSessions',
   claim: 'claim',
   releaseClaim: 'releaseClaim',
@@ -1483,6 +1498,9 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
     case 'dispatch':
       handleDispatch(ws, parsed, deps)
       break
+    case 'dispatchBounce':
+      handleCheapBounce(ws, parsed, deps, sender)
+      break
     case 'masterAssign': {
       const name = ws.data.sessionName
       if (typeof parsed.requestId !== 'string') return
@@ -1671,12 +1689,17 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       }
       const agent = typeof parsed.agent === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(parsed.agent)
         ? parsed.agent.toLowerCase() : undefined
+      const wakePane = typeof parsed.wakePane === 'string' && WAKE_PANE_ID_RE.test(parsed.wakePane.trim())
+        ? parsed.wakePane.trim() : undefined
       const conversationId = typeof parsed.conversationId === 'string' ? parsed.conversationId : ''
       const existingByInstance = parsed.instanceId ? deps.sessions.findByInstance(parsed.instanceId, host) : undefined
       const sameInstanceSwarmMove = !!existingByInstance && existingByInstance.swarm !== swarm
       const rawIncumbent = deps.sessions.registeredIdentity(normalized)
       const incumbent = sameInstanceSwarmMove && existingByInstance.name === normalized ? undefined : rawIncumbent
       const strictLeases = Boolean(deps.swarmConfig?.isConfigured())
+      const leaseReclaim: LeaseReclaimContext | undefined = strictLeases
+        ? { allowPaneReclaim: true, wakePane, agent }
+        : undefined
       const unidentifiedStrict = strictLeases && !parsed.instanceId
       if (incumbent && parsed.reclaimOnly === true) { logLifecycle(deps, ws, 'takeover_refused', 'name_occupied', { name: normalized, instanceId: parsed.instanceId, host, agent }); sendError(ws, 'name_occupied'); return }
       // When configured, unidentified callers cannot claim implicit pull takeover or explicit takeover (NameLeases guard).
@@ -1711,7 +1734,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         const ignoreLive = sameInstanceSwarmMove ? existingByInstance.name : (incumbent && takeover ? normalized : undefined)
         const canBypassLease = (!unidentifiedStrict && parsed.takeover === true) || (!!incumbent && takeover)
         const collides = reserved(normalized) ||
-          (!canBypassLease && deps.sessions.wouldCollide(normalized, reserved, parsed.instanceId, host, ignoreLive, strictLeases))
+          (!canBypassLease && deps.sessions.wouldCollide(normalized, reserved, parsed.instanceId, host, ignoreLive, strictLeases, leaseReclaim))
         if (collides) {
           sendError(ws, 'register rejected: protected_alias')
           return
@@ -1756,8 +1779,8 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
         (sameInstanceSwarmMove || (!!holder && prevJournalHolder === holder))
 
       handleRegister(ws, normalized, parsed.projectPath, parsed.instanceId, deps, {
-        agent, conversationId, host, swarm, requestedSwarm: rawSwarm, ws,
-      }, exact, reserved, parsed.role, movingSameName ? prevJournalSwarm : undefined, strictLeases)
+        agent, wakePane, conversationId, host, swarm, requestedSwarm: rawSwarm, ws,
+      }, exact, reserved, parsed.role, movingSameName ? prevJournalSwarm : undefined, strictLeases, leaseReclaim)
 
       if (siblingSockets.length > 0) {
         const movedMsg = JSON.stringify({ type: 'swarm_changed', swarm })
@@ -1822,7 +1845,7 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       for (const error of errors) sendError(ws, error)
       const core = parsed.chatId ? deps.swarmChannels?.isSwarmCoreChannel(parsed.chatId) : null
       if ((deps.busChannelId && parsed.chatId === deps.busChannelId) || core?.role === 'general') {
-        handleBusPost(ws, parsed.text, undefined, deps, files, { ...(requestId && { requestId }), ...(core && { swarm: core.swarm }) }, sender)
+        handleBusPost(ws, parsed.text, undefined, deps, files, { ...(requestId && { requestId }), ...(core && { swarm: core.swarm }) }, sender, false)
         break
       }
       void handleReply(ws, parsed.text, parsed.replyTo, files, deps, parsed.chatId, requestId, sender)
@@ -1902,12 +1925,13 @@ function handleRegister(
   projectPath: string,
   instanceId: string | undefined,
   deps: Readonly<WsDeps>,
-  identity: { agent?: string; conversationId?: string; host?: string; swarm: string; requestedSwarm?: string; ws: WsLike },
+  identity: { agent?: string; wakePane?: string; conversationId?: string; host?: string; swarm: string; requestedSwarm?: string; ws: WsLike },
   exact = false,
   reserved?: (name: string) => boolean,
   role?: string,
   movedFromSwarm?: string,
   strictLeases = false,
+  leaseReclaim?: LeaseReclaimContext,
 ): void {
   const sendCb = (msg: string) => ws.send(msg)
   ws.data.instanceId = instanceId
@@ -1920,6 +1944,7 @@ function handleRegister(
     { ...identity, lastPongAt: () => ws.data.appSeenAt ?? ws.data.lastPongAt },
     exact,
     strictLeases,
+    leaseReclaim,
   )
   ws.data.sessionName = actualName
   if (movedFromSwarm && actualName === name) {
@@ -2089,10 +2114,10 @@ function handleReact(ws: WsLike, chatId: string, messageId: string, emoji: strin
   })()
 }
 
-async function sendToDiscordAwait(client: Client, chatId: string, text: string, files?: readonly DiscordFile[], nonce?: string): Promise<string | undefined> {
+async function sendToDiscordAwait(client: Client, chatId: string, text: string, files?: readonly DiscordFile[], nonce?: string, canSendHome?: () => boolean): Promise<string | undefined> {
   try {
     const ch = await fetchTextChannelOrNull(client, chatId)
-    if (!ch || !('send' in ch)) return undefined
+    if (!ch || !('send' in ch) || (canSendHome && (!canSendHome() || ch.isDMBased?.()))) return undefined
     const sent = await ch.send({ content: text, ...(files?.length && { files: [...files] }), ...(nonce && { nonce, enforceNonce: true }) })
     noteSent(sent.id)
     return sent.id
@@ -2671,12 +2696,37 @@ function canAccessDirectChannel(ws: WsLike, deps: Readonly<WsDeps>, channel: str
   return false
 }
 
+/** Parse channelId=session pairs. Keep repeated IDs so several homes can share a channel. */
+export function parseChannelAssignments(raw?: string): Array<[channel: string, name: string]> {
+  const assignments: Array<[string, string]> = []
+  for (const pair of (raw ?? '').split(',')) {
+    const [channel, name] = pair.split('=').map(value => value.trim())
+    if (channel && name) assignments.push([channel, name])
+  }
+  return assignments
+}
+
+function homeChannelFor(deps: Readonly<WsDeps>, name: string, generalId: string): string | undefined {
+  const homes = deps.homeChannels
+  const exact = homes?.get(name)
+  if (exact) return exact === generalId ? undefined : exact
+  let best: string | undefined
+  let longest = -1
+  for (const [pattern, channel] of homes ?? []) {
+    const length = pattern.length - 1
+    if (!pattern.endsWith('*') || length <= longest || !name.startsWith(pattern.slice(0, -1))) continue
+    best = channel
+    longest = length
+  }
+  return best === generalId ? undefined : best
+}
+
 /**
  * Post `[from → to] text` to the bus channel (so humans see the conversation).
  * `to` must be an exact session name. Omitting it mirrors the message and wakes nobody.
  * `to=all` or `to=@all:synthesis` is an explicit fan-out.
  */
-export function handleBusPost(ws: WsLike, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target): void {
+export function handleBusPost(ws: WsLike, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target, useHome = true): void {
   const from = ws.data.sessionName
   if (!from) {
     sendOperationError(ws, publish?.requestId, 'Cannot post to bus: not registered')
@@ -2687,7 +2737,8 @@ export function handleBusPost(ws: WsLike, text: string, to: string | undefined, 
       sendOperationError(ws, publish?.requestId, 'Agent bus disabled: router has no DISCORD_BUS_CHANNEL')
       return
     }
-    postToChannel(ws, deps.busChannelId, undefined, text, to, deps, files, publish, sender, DEFAULT_SWARM)
+    postToChannel(ws, deps.busChannelId, undefined, text, to, deps, files, publish, sender, DEFAULT_SWARM,
+      useHome ? homeChannelFor(deps, from, deps.busChannelId) : undefined)
     return
   }
   let targetSwarm = callerSwarm(deps, from)
@@ -2713,7 +2764,8 @@ export function handleBusPost(ws: WsLike, text: string, to: string | undefined, 
     sendOperationError(ws, publish?.requestId, targetSwarm === DEFAULT_SWARM ? 'Agent bus disabled: router has no DISCORD_BUS_CHANNEL' : 'swarm_not_ready')
     return
   }
-  postToChannel(ws, generalId, undefined, text, to, deps, files, publish, sender, targetSwarm)
+  postToChannel(ws, generalId, undefined, text, to, deps, files, publish, sender, targetSwarm,
+    useHome ? homeChannelFor(deps, from, generalId) : undefined)
 }
 
 export function channelSubscribers(deps: Readonly<WsDeps>, channelId: string): string[] {
@@ -2803,6 +2855,7 @@ async function handleChannelPost(ws: WsLike, msg: WsChannelPost, deps: Readonly<
 interface MirrorDelivery {
   messageId?: string
   copyId?: string
+  homeChannel?: string
 }
 
 const mirrorAttempts = new WeakMap<Inboxes, Map<string, {
@@ -2831,21 +2884,49 @@ function tryPublishMirror(deps: Readonly<WsDeps>, plan: PublishMirror, text: str
   const timeout = new Promise<MirrorDelivery>(resolve => {
     deadline = setTimeout(() => { expired = true; resolve({ ...delivered }) }, 2_000)
   })
-  const send = async (destination: { where: string; origin: string }, field: keyof MirrorDelivery) => {
+  const send = async (destination: { where: string; origin: string }, kind: 'main' | 'copy' | 'home',
+    homeExpired?: () => boolean): Promise<string | undefined> => {
     const chunks = chunk(`**[${plan.from} → ${plan.label}]**${destination.origin} ${text}`, deps.chunkLimit, deps.chunkMode)
     let first: string | undefined
     for (const [index, content] of chunks.entries()) {
-      if (expired) return
-      const nonceParts = field === 'copyId' ? [attemptKey, index, 'copy'] : [attemptKey, index]
+      if (expired || homeExpired?.()) return
+      const nonceParts = kind === 'main' ? [attemptKey, index] : [attemptKey, index, kind]
       const nonce = createHash('sha256').update(JSON.stringify(nonceParts)).digest('hex').slice(0, 25)
-      const messageId = await sendToDiscordAwait(deps.client, destination.where, content, index === 0 ? files : undefined, nonce)
+      const messageId = await sendToDiscordAwait(deps.client, destination.where, content, index === 0 ? files : undefined,
+        nonce, homeExpired && (() => !expired && !homeExpired()))
       if (!messageId) return
       first ??= messageId
     }
-    delivered[field] = first
+    return first
   }
-  const sends = plan.copyOnly ? [] : [send(plan, 'messageId')]
-  if (plan.copy) sends.push(send(plan.copy, 'copyId'))
+  const sendPrimary = async () => {
+    const home = plan.home
+    if (home) {
+      let homeExpired = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const homeTimeout = new Promise<undefined>(resolve => {
+        // Leave time in the existing mirror deadline for the general channel fallback.
+        timer = setTimeout(() => { homeExpired = true; resolve(undefined) }, 800)
+      })
+      const publishHome = async () => {
+        if (agentPostError(deps, home.channel, plan.from, plan.label)) return
+        const scoped = await assertChannelInSwarm(deps, plan.from, home.channel)
+        if (!scoped.ok || scoped.swarm !== home.swarm || scoped.dm || scoped.bridge) return
+        return send({ where: home.channel, origin: plan.origin }, 'home', () => homeExpired)
+      }
+      const messageId = await Promise.race([publishHome().catch(() => undefined), homeTimeout])
+        .finally(() => clearTimeout(timer))
+      if (messageId && !expired) {
+        delivered.messageId = messageId
+        delivered.homeChannel = home.channel
+        return
+      }
+      process.stdout.write(JSON.stringify({ event: 'home_channel_fallback', from: plan.from, channel: home.channel }) + '\n')
+    }
+    delivered.messageId = await send(plan, 'main')
+  }
+  const sends = plan.copyOnly ? [] : [sendPrimary()]
+  if (plan.copy) sends.push(send(plan.copy, 'copy').then(id => { delivered.copyId = id }))
   const attempt = Promise.race([Promise.all(sends).then(() => delivered), timeout]).finally(() => {
     clearTimeout(deadline)
     attempts?.delete(attemptKey)
@@ -2905,7 +2986,7 @@ async function mirrorToSeedBridge(
   }
 }
 
-function postToChannel(ws: WsLike, channelId: string, channelName: string | undefined, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target, channelSwarm = DEFAULT_SWARM): void {
+function postToChannel(ws: WsLike, channelId: string, channelName: string | undefined, text: string, to: string | undefined, deps: Readonly<WsDeps>, files?: DiscordFile[], publish?: { requestId?: string; publish_id?: string; swarm?: string }, sender?: Target, channelSwarm = DEFAULT_SWARM, home?: string): void {
   const from = ws.data.sessionName!
   const requestId = typeof publish?.requestId === 'string' ? publish.requestId : undefined
   const reply = (ok: boolean, data: string) => {
@@ -2935,9 +3016,9 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
     if (retryRestriction) { reply(false, retryRestriction); return }
     const copyOnly = retry.mirror.copyOnly
     const attemptKey = JSON.stringify([key, copyOnly ? 'uncommitted' : retry.at])
-    void tryPublishMirror(deps, retry.mirror, text, files, attemptKey).then(({ messageId, copyId }) => {
+    void tryPublishMirror(deps, retry.mirror, text, files, attemptKey).then(({ messageId, copyId, homeChannel }) => {
       const delivered = copyOnly ? copyId : messageId
-      if (delivered) inboxes!.publishMirrored(key, retry.at, delivered)
+      if (delivered) inboxes!.publishMirrored(key, retry.at, delivered, homeChannel)
       const result: PublishResult = delivered ? retry.result : copyOnly
         ? { ...retry.result, copy: 'failed' }
         : { ...retry.result, mirror: 'failed' }
@@ -3002,7 +3083,11 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
 
   const body = allMode === 'synthesis' ? `${text}\n\n(synthesis: read this channel for earlier replies before adding anything)` : text
   const result: PublishResult = { publish_id: id, committed: targets }
-  const mirror: PublishMirror = { where, label: toLabel, origin, copy, from, fingerprint: mirrorFingerprint(text, files), sender }
+  const mirror: PublishMirror = {
+    where, label: toLabel, origin, copy, from, fingerprint: mirrorFingerprint(text, files), sender,
+    // Human-directed posts keep the existing human destination and reply binding.
+    ...(home && toLabel !== 'human' && { home: { channel: home, swarm: channelSwarm } }),
+  }
   const messages = targets.map(name => {
     const stamped = admission(deps, name, meta)
     if (!stamped) throw new Error('unknown_target')
@@ -3018,13 +3103,13 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   if (seedMirror) void mirrorToSeedBridge(deps, seedMirror, text).catch(() => {})
   const activityTerm = coordinatorTerm(deps, ws)
   const attemptKey = JSON.stringify([key, record ? now : 'uncommitted'])
-  void tryPublishMirror(deps, mirror, text, files, attemptKey).then(({ messageId, copyId }) => {
+  void tryPublishMirror(deps, mirror, text, files, attemptKey).then(({ messageId, copyId, homeChannel }) => {
     const copyFailed = !!copy && !copyId
     if (copyId) inboxes?.setMirror([], copyId, sender)
     if (messageId) {
-      if (record) inboxes?.publishMirrored(key, now, messageId)
+      if (record) inboxes?.publishMirrored(key, now, messageId, homeChannel)
       else {
-        inboxes?.setMirror(entries.map(entry => entry.id), messageId, sender)
+        inboxes?.setMirror(entries.map(entry => entry.id), messageId, sender, homeChannel)
         if (publish && (publish.publish_id !== undefined || requestId) && !inboxes?.publish(key)) {
           const pendingCopy = copyFailed ? { ...mirror, copyOnly: true as const } : undefined
           inboxes?.commit([], { key, result, at: now, mirror: pendingCopy })
@@ -3032,7 +3117,7 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
       }
     }
     if (!inboxes) {
-      deliverNamed(targets, body, { ...meta, ...(messageId && { message_id: messageId }) }, deps)
+      deliverNamed(targets, body, { ...meta, ...(messageId && { message_id: messageId }), ...(homeChannel && { chat_id: homeChannel }) }, deps)
     } else {
       entries.forEach((entry, index) => {
         const pending = inboxes.get(entry.id)
@@ -3130,6 +3215,157 @@ function oneHumanTarget(deps: Readonly<WsDeps> | undefined, meta: ChannelMeta, n
 function interactiveNames(deps: Readonly<WsDeps> | undefined, sessions: SessionManager, pool: readonly string[]): string[] {
   const live = new Set((deps ? deps.sessions : sessions).getSessions().map(s => s.name))
   return pool.filter(n => live.has(n) && !pullSessions.has(n))
+}
+
+function dispatchHolder(deps: Readonly<WsDeps>, name: string): string | undefined {
+  const target = deps.inboxes?.target(name)
+  if (target) return identityKey(target)
+  const identity = deps.sessions.registeredIdentity(name)
+  return identity?.instanceId ? JSON.stringify([identity.host, identity.instanceId, identity.conversationId]) : undefined
+}
+
+function dispatchFallback(deps: Readonly<WsDeps>, job: DispatchMail): string {
+  const names = deps.swarmConfig?.isConfigured() ? swarmMembers(deps, job.swarm) : allNames(deps)
+  return oneHumanTarget(deps, job.meta, names, job.swarm) ?? deps.cheapDispatch!.model.owner
+}
+
+function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result: DispatchResult, bouncing = false): string {
+  const dispatch = deps.cheapDispatch!
+  const { decision, usage, latencyMs } = result
+  const key = JSON.stringify([bouncing ? 'dispatch-bounce' : 'cheap-dispatch', job.swarm, job.id])
+  const settle = (owner: string, holder?: string) => {
+    try {
+      if (bouncing) dispatch.markBounced(job.id)
+      else dispatch.finish(job, owner, holder)
+      deps.inboxes?.forgetPublish(key)
+    } catch {
+      // The inbox already has the mail and its deduplication receipt. Leave it in place for recovery.
+      process.stderr.write('cheap dispatch: inbox committed, could not clear dispatch state\n')
+    }
+  }
+  const previous = deps.inboxes?.publish(key)
+  if (previous) {
+    const owner = previous.result.committed[0]!
+    settle(owner, previous.holder)
+    return owner
+  }
+
+  const elected = deps.coordinator?.election.holder(job.swarm).master
+  const channelOwner = job.meta.chat_id ? deps.channelOwners?.get(job.meta.chat_id) : undefined
+  const candidates = bouncing ? [dispatch.model.owner] : [decision.owner, dispatch.model.owner, elected, channelOwner]
+  const chain = [...new Set(candidates.filter((name): name is string => !!name))]
+    .filter(name => !deps.swarmConfig?.isConfigured() || knownSwarm(deps, name) === undefined ||
+      knownSwarm(deps, name) === job.swarm || isCrossSwarm(deps, name))
+  const live = chain.filter(name => onlineBusAgent(deps, name))
+  const ordered = live.length ? [...live, ...chain.filter(name => !live.includes(name))] : chain
+  // A known owner might move while the API is running. The escalation mailbox stays scoped to the source swarm.
+  if (!ordered.length) ordered.push(dispatch.model.owner)
+  let failure: unknown
+  for (const owner of ordered) {
+    const holder = dispatchHolder(deps, owner)
+    const escalate = decision.escalate || owner === dispatch.model.owner
+    try {
+      const delivered = deliver(deps, owner, job.text, {
+        ...job.meta, to: owner, routed: bouncing ? 'bounced' : 'cheap-dispatch',
+        ...(!bouncing && { dispatch_rule: decision.rule, dispatch_reason: decision.reason, dispatch_escalate: String(escalate) }),
+      }, undefined, {
+        key, holder, swarm: isCrossSwarm(deps, owner) ? callerSwarm(deps, owner) : job.swarm,
+      })
+      if (!delivered) continue
+    } catch (err) {
+      failure = err
+      continue
+    }
+    settle(owner, holder)
+    dispatch.model.log({
+      event: bouncing ? 'cheap_dispatch_bounce' : 'cheap_dispatch',
+      messageId: job.id, channel: redactDispatchText(job.meta.channel ?? job.meta.chat_id ?? ''),
+      owner, escalate, rule: decision.rule, latencyMs,
+      promptTokens: usage?.prompt_tokens ?? 0, completionTokens: usage?.completion_tokens ?? 0,
+      ...((!live.length || result.error) && { error: !live.length ? 'no_live_target' : result.error }),
+    })
+    return owner
+  }
+  throw failure ?? new Error('inbox_commit_failed')
+}
+
+function routeCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, members: readonly string[], pool: readonly string[]): string[] {
+  const dispatch = deps.cheapDispatch!
+  if (dispatch.has(job.id)) return []
+  const finish = (result: DispatchResult) => {
+    const owner = deliverCheapDispatch(deps, job, result)
+    deps.unread?.bump(pool.filter(name => name !== owner))
+    return owner
+  }
+  try {
+    dispatch.begin(job)
+  } catch {
+    const fallback = dispatch.model.fallback(dispatchFallback(deps, job), 'pending_write_failed')
+    const owner = finish(fallback)
+    deps.onRouteNote?.(`routed to ${owner} (cheap dispatch)`)
+    return [owner]
+  }
+  const recent = dispatch.context(job.meta.chat_id ?? '')
+  const precheck = dispatch.model.precheck(job.text, recent)
+  if (precheck) {
+    const owner = finish(precheck)
+    deps.onRouteNote?.(`routed to ${owner} (cheap dispatch)`)
+    return [owner]
+  }
+  dispatch.inFlight.add(job.id)
+  deps.onRouteNote?.('dispatching')
+  const decide = async () => {
+    let result: DispatchResult
+    try {
+      result = await dispatch.model.choose({
+        text: job.text, channel: job.meta.channel ?? 'bus', recent,
+        roles: dispatch.roster(), known: new Set(members), fallback: dispatchFallback(deps, job),
+      })
+    } catch { result = dispatch.model.fallback(dispatchFallback(deps, job), 'dispatch_failed') }
+    let owner: string
+    try { owner = finish(result) } catch {
+      owner = finish(dispatch.model.fallback(dispatchFallback(deps, job), 'delivery_failed'))
+    }
+    deps.onAsyncRouteNote?.(job.meta, `routed to ${owner} (cheap dispatch)`)
+  }
+  void decide().catch(() => {
+    process.stderr.write('cheap dispatch: committed pending mail will be retried\n')
+  }).finally(() => dispatch.inFlight.delete(job.id))
+  return []
+}
+
+export function recoverCheapDispatch(deps: Readonly<WsDeps>): void {
+  const dispatch = deps.cheapDispatch
+  if (!dispatch) return
+  for (const job of dispatch.unresolved()) {
+    if (dispatch.inFlight.has(job.id)) continue
+    deps.humanMail?.remember(job.text, job.meta, job.swarm)
+    try { deliverCheapDispatch(deps, job, dispatch.model.fallback(dispatchFallback(deps, job), 'recovery')) } catch {
+      process.stderr.write('cheap dispatch: pending recovery will retry\n')
+    }
+  }
+}
+
+function handleCheapBounce(ws: WsLike, parsed: { requestId?: string; messageId?: string }, deps: Readonly<WsDeps>, sender?: Target): void {
+  const name = ws.data.sessionName
+  const dispatch = deps.cheapDispatch
+  const mail = typeof parsed.messageId === 'string' ? dispatch?.routed(parsed.messageId) : undefined
+  if (!dispatch || !name || !mail || mail.owner !== name ||
+      (mail.holder && mail.holder !== dispatchHolder(deps, name)) ||
+      (!sender && (!ws.data.sendCallback || !deps.sessions.ownsSender(name, ws.data.sendCallback))) ||
+      (sender && (!deps.inboxes || !nativeConnection(deps.inboxes, sender)))) {
+    sendOperationError(ws, parsed.requestId, 'bounce_not_owner')
+    return
+  }
+  if (mail.bounced) { sendOperationError(ws, parsed.requestId, 'already_bounced'); return }
+  try {
+    const owner = deliverCheapDispatch(deps, mail, {
+      decision: { owner: dispatch.model.owner, escalate: true, reason: 'Owner bounced the post', rule: 'bounce' }, latencyMs: 0,
+    }, true)
+    if (parsed.requestId) sendToolResult(ws, parsed.requestId, true, owner)
+  } catch (err) {
+    sendOperationError(ws, parsed.requestId, inboxError(err))
+  }
 }
 
 /** Dispatcher re-delivers a stored human post. Scoped to the dispatcher's swarm (§4). */
@@ -3337,6 +3573,14 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
     }
     deps.onRouteNote?.('queued_for_master')
     return []
+  }
+  if (deps?.cheapDispatch?.enabled && deps.inboxes && meta.from_human === 'true' && meta.message_id && meta.chat_id) {
+    const owner = deps.channelOwners?.get(meta.chat_id)
+    if (!owner || owner === deps.cheapDispatch.model.owner) {
+      return routeCheapDispatch(deps, {
+        id: meta.message_id, swarm: effectiveSwarm, text: content, meta: { ...meta, ...replyMeta },
+      }, members, pool)
+    }
   }
   const one = oneHumanTarget(deps, meta, members, effectiveSwarm)
   if (one) {

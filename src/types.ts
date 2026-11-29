@@ -45,6 +45,8 @@ export interface WsRegister {
   readonly generated?: boolean
   /** Optional role declaration ('master' for master candidates). */
   readonly role?: string
+  /** Optional tmux pane identifier for this seat (own pane or validated DISCORD_WAKE_PANE) for restart lease reclaim. */
+  readonly wakePane?: string
 }
 
 /** Plugin → Router: rename this session */
@@ -251,6 +253,7 @@ export type PluginToRouterMessage =
   | WsBusPost
   | { type: 'masterAssign'; requestId: string; msgId: string; owner: string; term: number }
   | { type: 'masterDemote'; requestId: string; swarm: string; alias?: string }
+  | { type: 'dispatchBounce'; requestId?: string; messageId: string }
   | WsDispatch
   | WsListSessions
   | WsRegister
@@ -444,6 +447,7 @@ export interface PublishResult {
 }
 
 type ForwardedGatewayCall =
+  | { op: 'dispatchBounce'; messageId: string }
   | (Omit<WsChannelPost, 'type'> & { op: 'channelPost' })
   | (Omit<WsReply, 'type'> & { op: 'reply' })
   | (Omit<WsFetchMessages, 'type'> & { op: 'fetchMessages' })

@@ -21,6 +21,7 @@ export interface InboxEntry extends QueuedMessage {
 
 export interface PublishMirror {
   readonly where: string
+  readonly home?: { readonly channel: string; readonly swarm: string }
   readonly label: string
   readonly origin: string
   readonly copy?: { readonly where: string; readonly origin: string }
@@ -37,6 +38,7 @@ interface PublishRecord {
   readonly at: number
   readonly mirror?: PublishMirror
   readonly durable?: true
+  readonly holder?: string
 }
 
 interface CompactionLimits { records: number; bytes: number }
@@ -49,12 +51,12 @@ type Record =
   | { op: 'ack'; ids: string[] }
   | { op: 'mark'; id: string; result: WakeResult; nudgeNumber?: number }
   | { op: 'bind'; target: Target; ids: string[] }
-  | { op: 'mirror'; ids: string[]; messageId: string; sender?: Target }
+  | { op: 'mirror'; ids: string[]; messageId: string; sender?: Target; channelId?: string }
   | { op: 'remember'; name: string; conv: string }
   | { op: 'release'; alias: string }
   | { op: 'renameLegacy'; name: string; ids: string[]; conv?: string }
   | { op: 'forgetPublish'; key: string }
-  | { op: 'publishMirrored'; key: string; at: number; messageId: string }
+  | { op: 'publishMirrored'; key: string; at: number; messageId: string; channelId?: string }
   | { op: 'counter'; key: string; n: number }
   | { op: 'receiptKey'; key: string }
 
@@ -284,7 +286,7 @@ export class Inboxes {
       case 'publishMirrored': {
         const publish = this.publishes.get(record.key)
         if (publish?.at !== record.at || !publish.mirror) break
-        this.apply({ op: 'mirror', ids: publish.mirror.entryIds ?? [], messageId: record.messageId, sender: publish.mirror.sender })
+        this.apply({ op: 'mirror', ids: publish.mirror.entryIds ?? [], messageId: record.messageId, sender: publish.mirror.sender, channelId: record.channelId })
         this.publishes.set(record.key, { ...publish, mirror: undefined })
         break
       }
@@ -296,7 +298,7 @@ export class Inboxes {
         if (record.sender) this.approvals.set(record.messageId, record.sender)
         for (const id of record.ids) {
           const entry = this.entries.get(id)
-          if (entry) this.put({ ...entry, meta: { ...entry.meta, message_id: record.messageId } })
+          if (entry) this.put({ ...entry, meta: { ...entry.meta, message_id: record.messageId, ...(record.channelId && { chat_id: record.channelId }) } })
         }
         break
       default:
@@ -325,9 +327,9 @@ export class Inboxes {
     if (this.publishes.get(key)?.durable) this.append({ op: 'forgetPublish', key })
   }
 
-  publishMirrored(key: string, at: number, messageId: string): void {
+  publishMirrored(key: string, at: number, messageId: string, channelId?: string): void {
     const publish = this.publishes.get(key)
-    if (publish?.at === at && publish.mirror) this.append({ op: 'publishMirrored', key, at, messageId })
+    if (publish?.at === at && publish.mirror) this.append({ op: 'publishMirrored', key, at, messageId, ...(channelId && { channelId }) })
   }
 
   release(alias: string): void {
@@ -371,8 +373,8 @@ export class Inboxes {
     return entries
   }
 
-  setMirror(ids: string[], messageId: string, sender?: Target): void {
-    if (ids.length || sender) this.append({ op: 'mirror', ids, messageId, ...(sender && { sender }) })
+  setMirror(ids: string[], messageId: string, sender?: Target, channelId?: string): void {
+    if (ids.length || sender) this.append({ op: 'mirror', ids, messageId, ...(sender && { sender }), ...(channelId && { channelId }) })
   }
 
   push(name: string, content: string, meta: ChannelMeta, swarm?: string): number {
