@@ -1,5 +1,6 @@
 import { redactDispatchText, type CheapDispatch, type DispatchMail, type DispatchResult } from './cheap-dispatch.js'
 import { SwarmCoordinator } from './swarm-coordinator.js'
+import type { ChannelDispatch } from './channel-dispatch.js'
 import { MasterPosts } from './master-posts.js'
 import { PING_MS, SILENCE_MS } from './keepalive.js'
 import { lifecycleLine, type LifecycleFields } from './lifecycle.js'
@@ -143,6 +144,7 @@ export interface WsDeps {
   readonly budget?: WakeBudget
   /** Session that receives untargeted human posts. Exact name. */
   readonly dispatcher?: string
+  readonly channelDispatch?: ChannelDispatch
   /** Channel id → owner session. Used when the dispatcher is offline. */
   readonly channelOwners?: ReadonlyMap<string, string>
   readonly homeChannels?: ReadonlyMap<string, string>
@@ -1120,6 +1122,7 @@ function matchesProtectedNames(names: readonly string[], name: string): boolean 
 function protectedRenameAlias(deps: Readonly<WsDeps>, name: string): boolean {
   const names = [
     ...(deps.admins ?? []), ...(deps.channelOwners?.values() ?? []), ...(deps.subs?.channelOwnerAliases() ?? []),
+    ...(deps.channelDispatch?.aliases() ?? []), ...(deps.channelDispatch?.admins ?? []),
     ...(deps.swarmConfig?.allProtectedAliases() ?? []),
   ]
   return matchesProtectedNames(names, name)
@@ -1145,6 +1148,8 @@ const GATEWAY_TOOL_HANDLERS = {
   channelPost: 'channelPost',
   reply: 'reply',
   fetchMessages: 'fetchMessages',
+  dispatch: 'dispatch',
+  channelDispatch: 'channelDispatch',
   dispatchBounce: 'dispatchBounce',
   busSessions: 'listSessions',
   claim: 'claim',
@@ -1496,7 +1501,10 @@ function dispatchLegacyMessage(ws: WsLike, parsed: PluginToRouterMessage, deps: 
       break
     }
     case 'dispatch':
-      handleDispatch(ws, parsed, deps)
+      handleDispatch(ws, parsed, deps, sender)
+      break
+    case 'channelDispatch':
+      handleChannelDispatch(ws, parsed, deps, sender)
       break
     case 'dispatchBounce':
       handleCheapBounce(ws, parsed, deps, sender)
@@ -3370,8 +3378,44 @@ function handleCheapBounce(ws: WsLike, parsed: { requestId?: string; messageId?:
   }
 }
 
+function currentDispatcherCaller(ws: WsLike, deps: Readonly<WsDeps>, sender?: Target): boolean {
+  const name = ws.data.sessionName
+  return !!name && (sender?.alias === name || (!ws.data.renamed && !!ws.data.sendCallback &&
+    deps.sessions.isPrimarySender(name, ws.data.sendCallback)))
+}
+
+function handleChannelDispatch(
+  ws: WsLike,
+  parsed: { requestId?: string; channel?: string; mode?: string },
+  deps: Readonly<WsDeps>,
+  sender?: Target,
+): void {
+  const { requestId, channel, mode } = parsed
+  if (typeof requestId !== 'string' || !requestId) { sendError(ws, 'channel_dispatch requires requestId'); return }
+  if (typeof channel !== 'string' || !channel || (mode !== 'on' && mode !== 'off')) {
+    sendToolResult(ws, requestId, false, 'channel_dispatch requires a channel ID and mode on or off')
+    return
+  }
+  const me = ws.data.sessionName
+  const config = deps.channelDispatch
+  const seat = config?.seat(channel)
+  if (!config || !seat || !me || !currentDispatcherCaller(ws, deps, sender) ||
+      (me !== seat && !config.admins.has(me))) {
+    sendToolResult(ws, requestId, false, 'channel_dispatch_forbidden')
+    return
+  }
+  try {
+    config.set(channel, mode)
+  } catch {
+    sendToolResult(ws, requestId, false, 'channel_dispatch_state_unavailable')
+    return
+  }
+  logLifecycle(deps, ws, 'channel_dispatch', `channel=${channel} mode=${mode}`, { name: me })
+  sendToolResult(ws, requestId, true, JSON.stringify({ channel, mode }))
+}
+
 /** Dispatcher re-delivers a stored human post. Scoped to the dispatcher's swarm (§4). */
-function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: string; to?: readonly unknown[] }, deps: Readonly<WsDeps>): void {
+function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: string; to?: readonly unknown[] }, deps: Readonly<WsDeps>, sender?: Target): void {
   const requestId = parsed.requestId
   const messageId = parsed.messageId
   const to = parsed.to
@@ -3381,25 +3425,32 @@ function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: st
   }
   const me = ws.data.sessionName
   if (!me) { sendToolResult(ws, requestId, false, 'not registered'); return }
-  if (!deps.dispatcher || me !== deps.dispatcher) {
+  const global = !sender && me === deps.dispatcher
+  const local = Array.from(deps.channelDispatch?.aliases() ?? []).includes(me) && currentDispatcherCaller(ws, deps, sender)
+  if (!global && !local) {
     sendToolResult(ws, requestId, false, 'only the dispatcher can re-deliver a human message')
     return
   }
   const mySwarm = callerSwarm(deps, me)
   const configured = Boolean(deps.swarmConfig?.isConfigured())
-  if (deps.coordinator?.get(mySwarm, messageId)) {
+  if (global && deps.coordinator?.get(mySwarm, messageId)) {
     sendToolResult(ws, requestId, false, 'use assign for a master-routed post')
     return
   }
   const saved = deps.humanMail?.get(messageId, configured ? mySwarm : undefined)
   if (!saved) {
     // Distinguish cross-swarm messageId when configured (§8).
-    if (configured && deps.humanMail?.get(messageId)) {
+    if (global && configured && deps.humanMail?.get(messageId)) {
       reportSeedFault(deps, 'cross_swarm', mySwarm, `${me} denied cross-swarm dispatch for message ${messageId}`)
       sendToolResult(ws, requestId, false, 'cross_swarm')
       return
     }
-    sendToolResult(ws, requestId, false, `no human message ${messageId}`)
+    sendToolResult(ws, requestId, false, global ? `no human message ${messageId}` : 'only the dispatcher can re-deliver a human message')
+    return
+  }
+  const seat = saved.meta.chat_id && deps.channelDispatch?.seat(saved.meta.chat_id)
+  if (seat ? (!local || seat !== me || saved.dispatcher !== me) : !global) {
+    sendToolResult(ws, requestId, false, 'only the dispatcher can re-deliver a human message')
     return
   }
   const names = configured ? swarmMembers(deps, mySwarm) : allNames(deps)
@@ -3566,7 +3617,22 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
       return []
     }
   }
-  if (configured && deps?.coordinator?.enabled(effectiveSwarm) && meta.message_id && meta.chat_id) {
+  const channel = meta.chat_id
+  const channelSeat = channel && deps?.channelDispatch?.seat(channel)
+  if (channel && channelSeat && deps && deps.channelDispatch?.mode(channel) === 'on' && meta.message_id &&
+      members.includes(channelSeat) && !pullSessions.has(channelSeat)) {
+    const native = deps.inboxes?.target(channelSeat)
+    const live = native ? !!nativeConnection(deps.inboxes!, native) : liveSession(deps, channelSeat)
+    const saved = deps.humanMail?.get(meta.message_id, effectiveSwarm)
+    if (live && saved && deliver(deps, channelSeat, content, { ...meta, ...replyMeta, to: channelSeat, routed: 'dispatcher' })) {
+      saved.dispatcher = channelSeat
+      Object.assign(saved.meta, replyMeta)
+      deps.unread?.bump(pool.filter(name => name !== channelSeat))
+      deps.onRouteNote?.(`routed to ${channelSeat}`)
+      return [channelSeat]
+    }
+  }
+  if (!channelSeat && configured && deps?.coordinator?.enabled(effectiveSwarm) && meta.message_id && meta.chat_id) {
     const master = deps.coordinator.accept(effectiveSwarm, meta.message_id, content, { ...meta, ...replyMeta }, audienceNames !== undefined)
     if (master) {
       deps.unread?.bump(pool.filter(name => name !== master))
@@ -3576,7 +3642,7 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
     deps.onRouteNote?.('queued_for_master')
     return []
   }
-  if (deps?.cheapDispatch?.enabled && deps.inboxes && meta.from_human === 'true' && meta.message_id && meta.chat_id) {
+  if (!channelSeat && deps?.cheapDispatch?.enabled && deps.inboxes && meta.from_human === 'true' && meta.message_id && meta.chat_id) {
     const owner = deps.channelOwners?.get(meta.chat_id)
     if (!owner || owner === deps.cheapDispatch.model.owner) {
       return routeCheapDispatch(deps, {
@@ -3584,7 +3650,7 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
       }, members, pool)
     }
   }
-  const one = oneHumanTarget(deps, meta, members, effectiveSwarm)
+  const one = channelSeat ? undefined : oneHumanTarget(deps, meta, members, effectiveSwarm)
   if (one) {
     send(one, content, { ...meta, ...replyMeta, to: one, routed: 'dispatcher' })
     deps?.unread?.bump(pool.filter(n => n !== one))
