@@ -2124,10 +2124,10 @@ function handleReact(ws: WsLike, chatId: string, messageId: string, emoji: strin
   })()
 }
 
-async function sendToDiscordAwait(client: Client, chatId: string, text: string, files?: readonly DiscordFile[], nonce?: string, canSendHome?: () => boolean): Promise<string | undefined> {
+async function sendToDiscordAwait(client: Client, chatId: string, text: string, files?: readonly DiscordFile[], nonce?: string, canSend?: (channel: TextBasedChannel) => boolean): Promise<string | undefined> {
   try {
     const ch = await fetchTextChannelOrNull(client, chatId)
-    if (!ch || !('send' in ch) || (canSendHome && (!canSendHome() || ch.isDMBased?.()))) return undefined
+    if (!ch || !('send' in ch) || (canSend && !canSend(ch))) return undefined
     const sent = await ch.send({ content: text, ...(files?.length && { files: [...files] }), ...(nonce && { nonce, enforceNonce: true }) })
     noteSent(sent.id)
     return sent.id
@@ -2879,7 +2879,10 @@ function mirrorFingerprint(text: string, files?: readonly DiscordFile[]): string
   return hash.digest('hex')
 }
 
-function tryPublishMirror(deps: Readonly<WsDeps>, plan: PublishMirror, text: string, files: DiscordFile[] | undefined, attemptKey: string): Promise<MirrorDelivery> {
+function tryPublishMirror(
+  deps: Readonly<WsDeps>, plan: PublishMirror, text: string, files: DiscordFile[] | undefined,
+  attemptKey: string, rememberHome?: () => void,
+): Promise<MirrorDelivery> {
   const inboxes = deps.inboxes
   let attempts = inboxes ? mirrorAttempts.get(inboxes) : undefined
   if (inboxes && !attempts) { attempts = new Map(); mirrorAttempts.set(inboxes, attempts) }
@@ -2888,41 +2891,76 @@ function tryPublishMirror(deps: Readonly<WsDeps>, plan: PublishMirror, text: str
     if (inFlight.fingerprint !== plan.fingerprint) return Promise.reject(new Error('publish_payload_mismatch'))
     return inFlight.result
   }
+
+  const split = (origin: string) => chunk(`**[${plan.from} → ${plan.label}]**${origin} ${text}`, deps.chunkLimit, deps.chunkMode)
+  const primaryChunks = plan.copyOnly ? [] : split(plan.origin)
+  const copyChunks = plan.copy ? split(plan.copy.origin) : []
+  // Leave room for sequential chunks, within the client's 30-second tool timeout.
+  const budgetMs = Math.min(25_000, 2_000 * Math.max(1, primaryChunks.length, copyChunks.length))
   let expired = false
-  let deadline: number | ReturnType<typeof setTimeout>
+  let homeStarted = plan.homeStarted === true
+  let pendingHomeFirst = false
+  const keepHome = () => {
+    if (homeStarted) return
+    homeStarted = true
+    try { rememberHome?.() } catch {
+      process.stderr.write('discord: could not record home mirror progress\n')
+    }
+  }
+  let deadline: ReturnType<typeof setTimeout> | undefined
   const delivered: MirrorDelivery = {}
   const timeout = new Promise<MirrorDelivery>(resolve => {
-    deadline = setTimeout(() => { expired = true; resolve({ ...delivered }) }, 2_000)
+    deadline = setTimeout(() => {
+      expired = true
+      // A submitted first chunk may still be accepted after our deadline.
+      if (pendingHomeFirst) keepHome()
+      resolve({ ...delivered })
+    }, budgetMs)
   })
-  const send = async (destination: { where: string; origin: string }, kind: 'main' | 'copy' | 'home',
-    homeExpired?: () => boolean): Promise<string | undefined> => {
-    const chunks = chunk(`**[${plan.from} → ${plan.label}]**${destination.origin} ${text}`, deps.chunkLimit, deps.chunkMode)
+
+  const send = async (where: string, chunks: readonly string[], kind: 'main' | 'copy' | 'home',
+    beginHome?: () => boolean): Promise<string | undefined> => {
     let first: string | undefined
     for (const [index, content] of chunks.entries()) {
-      if (expired || homeExpired?.()) return
+      if (expired) return
       const nonceParts = kind === 'main' ? [attemptKey, index] : [attemptKey, index, kind]
       const nonce = createHash('sha256').update(JSON.stringify(nonceParts)).digest('hex').slice(0, 25)
-      const messageId = await sendToDiscordAwait(deps.client, destination.where, content, index === 0 ? files : undefined,
-        nonce, homeExpired && (() => !expired && !homeExpired()))
+      const messageId = await sendToDiscordAwait(deps.client, where, content, index === 0 ? files : undefined, nonce,
+        ch => {
+          if (expired) return false
+          if (kind !== 'home') return true
+          return !ch.isDMBased?.() && (index !== 0 || beginHome?.() === true)
+        })
+      if (kind === 'home' && index === 0) {
+        pendingHomeFirst = false
+        if (messageId) keepHome()
+      }
       if (!messageId) return
       first ??= messageId
     }
     return first
   }
+
   const sendPrimary = async () => {
     const home = plan.home
     if (home) {
-      let homeExpired = false
+      let fallbackStarted = false
       let timer: ReturnType<typeof setTimeout> | undefined
       const homeTimeout = new Promise<undefined>(resolve => {
-        // Leave time in the existing mirror deadline for the general channel fallback.
-        timer = setTimeout(() => { homeExpired = true; resolve(undefined) }, 800)
+        if (homeStarted) return
+        // A submitted Discord send may succeed late, so only time out home preflight.
+        timer = setTimeout(() => { fallbackStarted = true; resolve(undefined) }, 800)
       })
       const publishHome = async () => {
         if (agentPostError(deps, home.channel, plan.from, plan.label)) return
         const scoped = await assertChannelInSwarm(deps, plan.from, home.channel)
-        if (!scoped.ok || scoped.swarm !== home.swarm || scoped.dm || scoped.bridge) return
-        return send({ where: home.channel, origin: plan.origin }, 'home', () => homeExpired)
+        if (!scoped.ok || scoped.swarm !== home.swarm || scoped.dm || scoped.bridge || fallbackStarted || expired) return
+        return send(home.channel, primaryChunks, 'home', () => {
+          if (fallbackStarted) return false
+          clearTimeout(timer)
+          pendingHomeFirst = true
+          return true
+        })
       }
       const messageId = await Promise.race([publishHome().catch(() => undefined), homeTimeout])
         .finally(() => clearTimeout(timer))
@@ -2931,12 +2969,13 @@ function tryPublishMirror(deps: Readonly<WsDeps>, plan: PublishMirror, text: str
         delivered.homeChannel = home.channel
         return
       }
+      if (homeStarted || expired) return
       process.stdout.write(JSON.stringify({ event: 'home_channel_fallback', from: plan.from, channel: home.channel }) + '\n')
     }
-    delivered.messageId = await send(plan, 'main')
+    delivered.messageId = await send(plan.where, primaryChunks, 'main')
   }
   const sends = plan.copyOnly ? [] : [sendPrimary()]
-  if (plan.copy) sends.push(send(plan.copy, 'copy').then(id => { delivered.copyId = id }))
+  if (plan.copy) sends.push(send(plan.copy.where, copyChunks, 'copy').then(id => { delivered.copyId = id }))
   const attempt = Promise.race([Promise.all(sends).then(() => delivered), timeout]).finally(() => {
     clearTimeout(deadline)
     attempts?.delete(attemptKey)
@@ -3026,7 +3065,8 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
     if (retryRestriction) { reply(false, retryRestriction); return }
     const copyOnly = retry.mirror.copyOnly
     const attemptKey = JSON.stringify([key, copyOnly ? 'uncommitted' : retry.at])
-    void tryPublishMirror(deps, retry.mirror, text, files, attemptKey).then(({ messageId, copyId, homeChannel }) => {
+    const rememberHome = () => inboxes!.markHomeMirrorStarted(key, retry.at)
+    void tryPublishMirror(deps, retry.mirror, text, files, attemptKey, rememberHome).then(({ messageId, copyId, homeChannel }) => {
       const delivered = copyOnly ? copyId : messageId
       if (delivered) inboxes!.publishMirrored(key, retry.at, delivered, homeChannel)
       const result: PublishResult = delivered ? retry.result : copyOnly
@@ -3113,7 +3153,8 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   if (seedMirror) void mirrorToSeedBridge(deps, seedMirror, text).catch(() => {})
   const activityTerm = coordinatorTerm(deps, ws)
   const attemptKey = JSON.stringify([key, record ? now : 'uncommitted'])
-  void tryPublishMirror(deps, mirror, text, files, attemptKey).then(({ messageId, copyId, homeChannel }) => {
+  const rememberHome = record && inboxes ? () => inboxes.markHomeMirrorStarted(key, now) : undefined
+  void tryPublishMirror(deps, mirror, text, files, attemptKey, rememberHome).then(({ messageId, copyId, homeChannel }) => {
     const copyFailed = !!copy && !copyId
     if (copyId) inboxes?.setMirror([], copyId, sender)
     if (messageId) {
