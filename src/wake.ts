@@ -62,13 +62,20 @@ export class CostClasses {
   }
 }
 
+interface SavedHumanMail {
+  content: string
+  meta: Record<string, string | undefined>
+  swarm: string
+  dispatcher?: string
+}
+
 /**
  * Recent human posts, partitioned per swarm and keyed by Discord message id (§4).
  * The dispatcher re-delivers one of these verbatim. Not durable: a restart forgets them.
  */
 export class HumanMail {
   private readonly partitions = new Map<string, {
-    items: Map<string, { content: string; meta: Record<string, string | undefined>; swarm: string }>
+    items: Map<string, SavedHumanMail>
     ids: string[]
   }>()
 
@@ -86,7 +93,7 @@ export class HumanMail {
     }
   }
 
-  get(id: string, swarm?: string): { content: string; meta: Record<string, string | undefined>; swarm: string } | undefined {
+  get(id: string, swarm?: string): SavedHumanMail | undefined {
     if (swarm !== undefined) return this.partitions.get(swarm)?.items.get(id)
     for (const part of this.partitions.values()) {
       const hit = part.items.get(id)

@@ -1456,6 +1456,18 @@ export async function startPlugin(): Promise<void> {
         },
       },
       {
+        name: 'channel_dispatch',
+        description: 'Set routing for a configured channel. On wakes only its designated dispatcher when available. Off wakes live interactive subscribers. Requires the designated dispatcher or a dispatcher admin.',
+        inputSchema: {
+          type: 'object' as const,
+          properties: {
+            channel: { type: 'string', description: 'Discord channel ID from channel_list' },
+            mode: { type: 'string', enum: ['on', 'off'] },
+          },
+          required: ['channel', 'mode'],
+        },
+      },
+      {
         name: 'assign',
         description: 'Swarm master only. Assign a routed human post to an exact session in this swarm.',
         inputSchema: {
@@ -1772,6 +1784,14 @@ export async function startPlugin(): Promise<void> {
           const to = Array.isArray(args.to) ? args.to.filter((n): n is string => typeof n === 'string' && n.length > 0) : []
           if (!messageId || to.length === 0) throw new Error('dispatch requires message_id and to (exact session names)')
           const r = await sendToolRequest({ type: 'dispatch', messageId, to })
+          return { content: [{ type: 'text', text: r }] }
+        }
+        case 'channel_dispatch': {
+          const { channel, mode } = args
+          if (typeof channel !== 'string' || !channel || (mode !== 'on' && mode !== 'off')) {
+            throw new Error('channel_dispatch requires a channel ID and mode on or off')
+          }
+          const r = await sendToolRequest({ type: 'channelDispatch', channel, mode })
           return { content: [{ type: 'text', text: r }] }
         }
         case 'bus_rename': {

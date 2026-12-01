@@ -8,6 +8,7 @@
  */
 
 import { configuredCheapDispatch } from './cheap-dispatch.js'
+import { ChannelDispatch } from './channel-dispatch.js'
 import { loadEnvFile, gate, checkApprovals, loadAccess, getStateDir } from './access.js'
 import { createDiscordClient, safeAttName, TypingManager } from './discord.js'
 import { SessionManager, ProjectHistory } from './sessions.js'
@@ -177,6 +178,9 @@ const wakeBudget = new WakeBudget({
 })
 // channelId=session,channelId=session. Owner receives untargeted human posts when the dispatcher is offline.
 const channelOwners = new Map(parseChannelAssignments(process.env.DISCORD_CHANNEL_OWNERS))
+const channelDispatch = ChannelDispatch.inStateDir(STATE_DIR,
+  new Map(parseChannelAssignments(process.env.DISCORD_CHANNEL_DISPATCHERS)),
+  new Set((process.env.DISCORD_CHANNEL_DISPATCH_ADMINS ?? '').split(',').map(name => name.trim()).filter(Boolean)))
 const homeChannels = new Map(parseChannelAssignments(process.env.DISCORD_HOME_CHANNELS).map(([channel, name]) => [name, channel]))
 
 function parsePositiveNumber(raw: string | undefined): number | undefined {
@@ -329,6 +333,7 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   activity,
   budget: wakeBudget,
   dispatcher: process.env.DISCORD_DISPATCHER || undefined,
+  channelDispatch,
   channelOwners,
   homeChannels,
   get agentChannels() { return isBusOrSwarmActive() ? agentChannels : undefined },
@@ -567,7 +572,7 @@ async function handleInbound(msg: Message): Promise<void> {
     msg.channelId,
     id => {
       if (!isBusOrSwarmActive()) return false
-      if (id === BUS_CHANNEL || id === HUMAN_CHANNEL || subs.channels().has(id)) return true
+      if (id === BUS_CHANNEL || id === HUMAN_CHANNEL || channelDispatch.seat(id) || subs.channels().has(id)) return true
       const owner = directChannelOwner(wsDepsRef, id)
       if (!owner) return false
       if (!swarmConfig.isConfigured()) return true

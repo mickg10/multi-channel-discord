@@ -157,6 +157,13 @@ export interface WsDispatch {
   readonly to: readonly string[]
 }
 
+export interface WsChannelDispatch {
+  readonly type: 'channelDispatch'
+  readonly requestId: string
+  readonly channel: string
+  readonly mode: 'on' | 'off'
+}
+
 /** Request the list of connected sessions (answered with a toolResult). */
 export interface WsListSessions {
   readonly type: 'listSessions'
@@ -257,6 +264,7 @@ export type PluginToRouterMessage =
   | { type: 'masterDemote'; requestId: string; swarm: string; alias?: string }
   | { type: 'dispatchBounce'; requestId?: string; messageId: string }
   | WsDispatch
+  | WsChannelDispatch
   | WsListSessions
   | WsRegister
   | WsRename
@@ -449,6 +457,8 @@ export interface PublishResult {
 }
 
 type ForwardedGatewayCall =
+  | (Omit<WsDispatch, 'type'> & { op: 'dispatch' })
+  | (Omit<WsChannelDispatch, 'type'> & { op: 'channelDispatch' })
   | { op: 'dispatchBounce'; messageId: string }
   | (Omit<WsChannelPost, 'type'> & { op: 'channelPost' })
   | (Omit<WsReply, 'type'> & { op: 'reply' })
