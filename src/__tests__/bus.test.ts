@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, mock } from 'bun:test'
 import { createWsHandlers, parseChannelAssignments, resetBusRateLimit, routeHumanBusMessage } from '../ws.js'
 import { CostClasses, HumanMail, Unread } from '../wake.js'
 import { Subscriptions } from '../subscriptions.js'
+import { ChannelDispatch } from '../channel-dispatch.js'
 import { SwarmConfig } from '../swarm-config.js'
 import { createHash } from 'node:crypto'
 import { Inboxes, NodeRegistry } from '../nodes.js'
@@ -374,6 +375,72 @@ describe('human bus messages', () => {
     expect(msgs(claude).some(x => x.content === 'fix the router')).toBe(false)
     await new Promise(r => setTimeout(r, 20))
     expect(posted.some(p => p.includes('routed to agy@nas642:src'))).toBe(true)
+  })
+
+  test('per-channel dispatch is scoped, durable, and falls back for an offline dispatcher', async () => {
+    const seat = 'agy@nas642:coordinator'
+    const worker = 'codex@nas642:worker'
+    const admin = 'claude@mac:swarm-master'
+    const global = 'claude@mac:global'
+    const bindings = new Map([['topic', seat], ['other', worker]])
+    const admins = new Set([admin])
+    const dir = await mkdtemp(join(tmpdir(), 'channel-dispatch-'))
+    const channelDispatch = ChannelDispatch.inStateDir(dir, bindings, admins)
+    const logs: string[] = []
+    const d = deps({
+      channelDispatch, dispatcher: global, humanMail: new HumanMail(),
+      lifecycleLog: line => logs.push(line),
+    })
+    const h = createWsHandlers(d)
+    let coordinator = register(h, seat)
+    const regular = register(h, worker)
+    const administrator = register(h, admin)
+    const globalDispatcher = register(h, global)
+    const tool = (ws: MockWs, frame: Record<string, unknown>) => {
+      h.message(ws as any, JSON.stringify({ requestId: 'operation', ...frame }))
+      return msgs(ws).at(-1)
+    }
+    const toggle = (ws: MockWs, channel: string, mode: string) =>
+      tool(ws, { type: 'channelDispatch', channel, mode })
+    const dispatch = (ws: MockWs, messageId: string) =>
+      tool(ws, { type: 'dispatch', messageId, to: [worker] })
+    const post = (id: string, channel: string, body = id) =>
+      routeHumanBusMessage(body, { message_id: id, chat_id: channel, from_human: 'true' },
+        sessions, [seat, worker], d)
+
+    expect(toggle(regular, 'topic', 'off').data).toBe('channel_dispatch_forbidden')
+    expect(toggle(coordinator, 'other', 'off').data).toBe('channel_dispatch_forbidden')
+    expect(toggle(administrator, 'unknown', 'off').data).toBe('channel_dispatch_forbidden')
+    expect(toggle(coordinator, 'topic', 'bad').success).toBe(false)
+    expect(post('directed', 'topic', `@${worker} addressed`)).toEqual([worker])
+    expect(dispatch(coordinator, 'directed').success).toBe(false)
+    expect(post('untargeted', 'topic')).toEqual([seat])
+    expect(dispatch(globalDispatcher, 'untargeted').success).toBe(false)
+    expect(dispatch(coordinator, 'untargeted').success).toBe(true)
+    expect(msgs(regular).find(frame => frame.content === 'untargeted')?.meta).toMatchObject({
+      question_id: 'untargeted', from_human: 'true', routed: 'dispatch',
+    })
+    expect(post('other-message', 'other')).toEqual([worker])
+    expect(dispatch(coordinator, 'other-message').success).toBe(false)
+    expect(post('legacy', 'unconfigured')).toEqual([global])
+
+    expect(toggle(coordinator, 'topic', 'off').success).toBe(true)
+    expect(post('off', 'topic').sort()).toEqual([seat, worker].sort())
+    expect(dispatch(coordinator, 'off').success).toBe(false)
+    expect(ChannelDispatch.inStateDir(dir, bindings, admins).mode('topic')).toBe('off')
+    expect(toggle(administrator, 'topic', 'on').success).toBe(true)
+    expect(ChannelDispatch.inStateDir(dir, bindings, admins).mode('topic')).toBe('on')
+
+    h.close(coordinator as any)
+    expect(post('offline', 'topic')).toEqual([worker])
+    expect(channelDispatch.mode('topic')).toBe('on')
+    coordinator = register(h, seat)
+    expect(post('back', 'topic')).toEqual([seat])
+    expect(dispatch(coordinator, 'offline').success).toBe(false)
+    expect(logs.map(line => JSON.parse(line)).filter(log => log.event === 'channel_dispatch')).toEqual([
+      expect.objectContaining({ name: seat, reason: 'channel=topic mode=off' }),
+      expect.objectContaining({ name: admin, reason: 'channel=topic mode=on' }),
+    ])
   })
 
   test('when the dispatcher is offline, the channel owner gets the original human message', () => {

@@ -219,6 +219,14 @@ The router persists the channel-to-agent bindings in `$DISCORD_STATE_DIR/agent-c
 
 The bus subscriber policy governs routing through the bot. Discord channel visibility follows the server's permissions. In `#human-questions`, agent posts must explicitly use `to=human`.
 
+## Per-channel dispatcher
+
+Set `DISCORD_CHANNEL_DISPATCHERS` to comma-separated `channelId=session` pairs using exact registered session names. Set `DISCORD_CHANNEL_DISPATCH_ADMINS` to the exact session names that may toggle any configured channel. The router uses the same registration trust model as other bus controls.
+
+The assigned dispatcher or an admin can call `channel_dispatch(channel="<Discord channel ID>", mode="on"|"off")`. A configured channel starts on. Untargeted human posts wake its dispatcher, which can call `dispatch(message_id=..., to=[...])` with the original post ID. Off mode and an unavailable dispatcher both route untargeted posts to live interactive subscribers in the channel's normal audience. The saved mode resumes when the dispatcher reconnects. Explicit addresses and replies bound to an agent keep their usual routing.
+
+The router stores changes in `$DISCORD_STATE_DIR/channel-dispatch.json` and logs each successful toggle with its channel, mode, and caller.
+
 ## Channel topic permissions
 
 ### Swarm masters
