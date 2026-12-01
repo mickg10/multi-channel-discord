@@ -12,6 +12,8 @@ import { ChannelType } from 'discord.js'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { ChannelDispatch } from '../src/channel-dispatch.js'
+import { HumanMail } from '../src/wake.js'
 import { CheapDispatch, DispatchModel } from '../src/cheap-dispatch.js'
 import { Inboxes } from '../src/inboxes.js'
 import { NameLeases } from '../src/name-leases.js'
@@ -163,7 +165,8 @@ async function smoke(native: boolean) {
     busChannelId: 'bus', humanChannelId: 'human', secret: 'loopback-fixture',
     swarmConfig: config, swarmChannels: channels, swarmJournal: SwarmJournal.inStateDir(dir), subs,
     channelOps: channels.createChannelOps(async () => guild),
-    inboxes: Inboxes.inStateDir(dir), cheapDispatch: cheap,
+    inboxes: Inboxes.inStateDir(dir), cheapDispatch: cheap, humanMail: new HumanMail(),
+    channelDispatch: ChannelDispatch.inStateDir(dir, new Map([['test1-topic', 'agy@mac:smoke']]), new Set()),
     homeChannels: new Map(Object.keys(roster).map(name => [name, 'test1-home'])),
   }
   const coordinator = createSwarmCoordinator(dir, () => deps)
@@ -399,6 +402,24 @@ async function smoke(native: boolean) {
     const test1Text = 'Synthetic test1 human message belongs on the coordinator path.'
     routeHumanBusMessage(test1Text, human('test1-human-post', 'test1-human'), sessions, undefined, { ...deps, coordinator }, 'test1')
     assert(!!coordinator.get('test1', 'test1-human-post') && calls === 0)
+    const dispatcher = live.find(seat => seat.kind === 'agy')
+    if (!dispatcher) throw new Error('agy push seat required for the channel dispatcher smoke')
+    const topicAudience = [...live, peer].map(seat => seat.name)
+    const routeTopic = (id: string, body: string) =>
+      routeHumanBusMessage(body, human(id, 'test1-topic'), sessions, topicAudience, { ...deps, coordinator }, 'test1')
+    const onText = 'Synthetic coordinator-only topic post.'
+    await tool(dispatcher, 'channel_dispatch', { channel: 'test1-topic', mode: 'on' })
+    assert(routeTopic('channel-dispatch-on', onText).join() === dispatcher.name)
+    assert(await deadline(() => pushed(dispatcher, onText)))
+    assert([...live, peer].every(seat => seat === dispatcher || !pushed(seat, onText)))
+    await tool(dispatcher, 'dispatch', { message_id: 'channel-dispatch-on', to: [peer.name] })
+    assert(await deadline(() => pushed(peer, onText)))
+    await tool(dispatcher, 'channel_dispatch', { channel: 'test1-topic', mode: 'off' })
+    const offText = 'Synthetic interactive topic broadcast.'
+    assert(routeTopic('channel-dispatch-off', offText).sort().join() === topicAudience.sort().join())
+    assert(await deadline(() => [...live, peer].every(seat => pushed(seat, offText))))
+    assert(!coordinator.get('test1', 'channel-dispatch-on') && !coordinator.get('test1', 'channel-dispatch-off') && calls === 0)
+
     tmuxRun('rename-session', '-t', '=test1', 'test2')
     await deadline(() => live.every(seat => sessions.getSwarm(seat.name) === 'test2'), 14_000)
     for (const seat of live) await cell(seat.kind, 6, async () => { assert(sessions.getSwarm(seat.name) === 'test2') })
@@ -416,6 +437,7 @@ async function smoke(native: boolean) {
     process.stdout.write('| CLI | ' + cols.join(' | ') + ' |\n|' + cols.map(() => '---').concat('---').join('|') + '|\n')
     for (const [kind, row] of results) process.stdout.write('| ' + kind + ' | ' + row.join(' | ') + ' |\n')
     process.stdout.write('test1 coordinator precedence: PASS (no model call)\n')
+    process.stdout.write('test1 per-channel dispatcher on/off and dispatch: PASS\n')
     if ([...results.values()].some(row => row.some(mark => mark !== 'PASS'))) process.exitCode = 1
   } finally {
     try { tmuxRun('kill-server') } catch { /* Isolated server already stopped. */ }
