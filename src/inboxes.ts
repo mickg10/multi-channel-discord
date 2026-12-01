@@ -22,6 +22,7 @@ export interface InboxEntry extends QueuedMessage {
 export interface PublishMirror {
   readonly where: string
   readonly home?: { readonly channel: string; readonly swarm: string }
+  readonly homeStarted?: true
   readonly label: string
   readonly origin: string
   readonly copy?: { readonly where: string; readonly origin: string }
@@ -325,6 +326,12 @@ export class Inboxes {
 
   forgetPublish(key: string): void {
     if (this.publishes.get(key)?.durable) this.append({ op: 'forgetPublish', key })
+  }
+
+  markHomeMirrorStarted(key: string, at: number): void {
+    const publish = this.publishes.get(key)
+    if (publish?.at !== at || !publish.mirror?.home || publish.mirror.homeStarted) return
+    this.append({ op: 'commit', entries: [], publish: { ...publish, mirror: { ...publish.mirror, homeStarted: true } } })
   }
 
   publishMirrored(key: string, at: number, messageId: string, channelId?: string): void {

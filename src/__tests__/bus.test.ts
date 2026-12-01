@@ -135,8 +135,13 @@ describe('busPost home channels', () => {
   const recipient = 'codex@mac:recipient'
   const subscriber = 'agy@mac:subscriber'
 
-  function setup(raw?: string, opts: { fail?: 'fetch' | 'post'; swarm?: string; inboxes?: Inboxes } = {}) {
+  function setup(raw?: string, opts: {
+    fail?: 'fetch' | 'post'; swarm?: string; inboxes?: Inboxes
+    homeLookupDelay?: number
+    beforeSend?: (id: string, index: number) => Promise<void>
+  } = {}) {
     const mirrors: string[] = []
+    const chunks: { channel: string; content: string; nonce?: string }[] = []
     const fetched: string[] = []
     const subs = new Subscriptions()
     subs.add(subscriber, 'home')
@@ -150,12 +155,15 @@ describe('busPost home channels', () => {
       }),
       client: { channels: { fetch: async (id: string) => {
         fetched.push(id)
+        if (id === 'home' && opts.homeLookupDelay) await Bun.sleep(opts.homeLookupDelay)
         if (id === 'home' && opts.fail === 'fetch') return null
         return {
           isTextBased: () => true,
-          send: async () => {
+          send: async ({ content, nonce }: { content: string; nonce?: string }) => {
             if (id === 'home' && opts.fail === 'post') throw new Error('fixture channel unavailable')
+            await opts.beforeSend?.(id, chunks.length)
             mirrors.push(id)
+            chunks.push({ channel: id, content, nonce })
             return { id: 'mid-' + id }
           },
         }
@@ -170,16 +178,16 @@ describe('busPost home channels', () => {
     const sender = connect(origin)
     const target = connect(recipient)
     const other = connect(subscriber)
-    async function post(to: string | undefined, requestId = 'post') {
-      h.message(sender, JSON.stringify({ type: 'busPost', text: 'review the release notes', to, requestId, publish_id: requestId }))
-      const deadline = Date.now() + 2500
+    async function post(to: string | undefined, requestId = 'post', text = 'review the release notes', publishId = requestId) {
+      h.message(sender, JSON.stringify({ type: 'busPost', text, to, requestId, publish_id: publishId }))
+      const deadline = Date.now() + 3500
       while (!msgs(sender).some(frame => frame.requestId === requestId)) {
         if (Date.now() > deadline) throw new Error('bus home fixture did not receive a result')
         await Bun.sleep(1)
       }
       return msgs(sender).find(frame => frame.requestId === requestId)
     }
-    return { sender, target, other, post, mirrors, fetched, h }
+    return { sender, target, other, post, mirrors, chunks, fetched, h }
   }
 
   test('mapped sender mirrors to home and preserves the directed recipient and message reference', async () => {
@@ -188,6 +196,73 @@ describe('busPost home channels', () => {
     expect(f.mirrors).toEqual(['home'])
     expect(msgs(f.target).find(frame => frame.type === 'message').meta).toMatchObject({ chat_id: 'home', message_id: 'mid-home' })
     expect(msgs(f.other).some(frame => frame.type === 'message')).toBe(false)
+  })
+
+  const longBody = 'A'.repeat(1900) + 'B'.repeat(1900) + 'C'.repeat(1900)
+
+  for (const delay of [400, 750]) {
+    test(`all three home chunks with ${delay} ms send latency keep their destination and first reference`, async () => {
+      const f = setup(`home=${origin}`, { inboxes: new Inboxes(), beforeSend: () => Bun.sleep(delay) })
+      const receipt = JSON.parse((await f.post(recipient, 'long', longBody)).data)
+      expect(receipt).toEqual({ publish_id: 'long', committed: [recipient] })
+      expect(f.mirrors).toEqual(['home', 'home', 'home'])
+      expect(f.chunks.map(value => value.content).join('')).toBe(`**[${origin} → ${recipient}]** ${longBody}`)
+      expect(msgs(f.target).find(frame => frame.type === 'message')?.meta).toMatchObject({ chat_id: 'home', message_id: 'mid-home' })
+    })
+  }
+
+  test('a timed-out home lookup falls back without a late home send', async () => {
+    const f = setup(`home=${origin}`, { homeLookupDelay: 900, inboxes: new Inboxes() })
+    expect(JSON.parse((await f.post(recipient)).data).committed).toEqual([recipient])
+    await Bun.sleep(180)
+    expect(f.fetched).toEqual(['home', 'bus1'])
+    expect(f.mirrors).toEqual(['bus1'])
+  })
+
+  test('an in-flight first home send cannot trigger a duplicate in general', async () => {
+    const inboxes = new Inboxes()
+    let finishFirstSend!: () => void
+    const firstSend = new Promise<void>(resolve => { finishFirstSend = resolve })
+    const first = setup(`home=${origin}`, { inboxes, beforeSend: () => firstSend })
+    expect(JSON.parse((await first.post(recipient)).data).mirror).toBe('failed')
+    expect(first.fetched).toEqual(['home'])
+
+    sessions = new SessionManager()
+    const retry = setup(`home=${origin}`, { inboxes, fail: 'fetch' })
+    expect(JSON.parse((await retry.post(recipient, 'retry', undefined, 'post')).data).mirror).toBe('failed')
+    finishFirstSend()
+    await Bun.sleep(0)
+    expect(first.mirrors).toEqual(['home'])
+    expect(retry.fetched).toEqual(['home'])
+    expect(retry.mirrors).toEqual([])
+  })
+
+  test('a partially accepted home mirror retries only in home across router restarts', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'partial-home-mirror-'))
+    const first = setup(`home=${origin}`, {
+      inboxes: Inboxes.inStateDir(dir),
+      beforeSend: async (channel, index) => {
+        if (channel === 'home' && index === 1) throw new Error('fixture chunk unavailable')
+      },
+    })
+    const receipt = { publish_id: 'partial', committed: [recipient] }
+    expect(JSON.parse((await first.post(recipient, 'partial', longBody)).data)).toEqual({ ...receipt, mirror: 'failed' })
+    expect(first.mirrors).toEqual(['home'])
+
+    sessions = new SessionManager()
+    const unavailable = setup(`home=${origin}`, { fail: 'fetch', inboxes: Inboxes.inStateDir(dir) })
+    expect(JSON.parse((await unavailable.post(recipient, 'retry-fail', longBody, 'partial')).data)).toEqual({
+      ...receipt, mirror: 'failed',
+    })
+    expect(unavailable.fetched).toEqual(['home'])
+    expect(unavailable.mirrors).toEqual([])
+
+    sessions = new SessionManager()
+    const retry = setup(`home=${origin}`, { inboxes: Inboxes.inStateDir(dir) })
+    expect(JSON.parse((await retry.post(recipient, 'retry-ok', longBody, 'partial')).data)).toEqual(receipt)
+    expect(retry.mirrors).toEqual(['home', 'home', 'home'])
+    expect(retry.chunks[0]?.nonce).toBe(first.chunks[0]?.nonce)
+    expect(msgs(retry.target).some(frame => frame.type === 'message')).toBe(false)
   })
 
   test('an unmapped sender uses general and explicit replies stay in general', async () => {
