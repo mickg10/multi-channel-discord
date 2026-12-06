@@ -249,7 +249,7 @@ const cheapDispatch = (() => {
     return undefined
   }
 })()
-const humanMail = new HumanMail()
+const humanMail = new HumanMail(pjoin(STATE_DIR, 'channel-dispatch-mail.json'))
 const conversations = new Conversations()
 const swarmConfig = SwarmConfig.inStateDir(STATE_DIR)
 const swarmJournal = SwarmJournal.inStateDir(STATE_DIR)

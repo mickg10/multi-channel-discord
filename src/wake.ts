@@ -7,6 +7,9 @@
  * A router restart therefore cannot replay chatter as wakes.
  */
 
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+
 export type CostClass = 'cheap' | 'standard' | 'premium'
 
 const COST_RANK: Record<CostClass, number> = { cheap: 0, standard: 1, premium: 2 }
@@ -62,22 +65,67 @@ export class CostClasses {
   }
 }
 
+const CHANNEL_DISPATCH_HISTORY_LIMIT = 200
+
 interface SavedHumanMail {
   content: string
   meta: Record<string, string | undefined>
   swarm: string
-  dispatcher?: string
+  channelDispatched?: true
 }
 
 /**
  * Recent human posts, partitioned per swarm and keyed by Discord message id (§4).
- * The dispatcher re-delivers one of these verbatim. Not durable: a restart forgets them.
+ * Channel-routed posts survive a router restart so a replacement dispatcher can re-deliver them.
  */
 export class HumanMail {
   private readonly partitions = new Map<string, {
     items: Map<string, SavedHumanMail>
     ids: string[]
   }>()
+
+  private readonly channelPosts = new Map<string, SavedHumanMail>()
+
+  constructor(private readonly channelFile?: string) {
+    if (!channelFile) return
+    try {
+      const rows: unknown = JSON.parse(readFileSync(channelFile, 'utf8'))
+      if (!Array.isArray(rows)) throw new Error('invalid channel dispatch mail')
+      for (const row of rows.slice(-CHANNEL_DISPATCH_HISTORY_LIMIT)) {
+        if (typeof row?.content !== 'string' || typeof row.swarm !== 'string' ||
+            typeof row.meta?.chat_id !== 'string' || typeof row.meta.message_id !== 'string' ||
+            row.meta.from_human !== 'true' || row.channelDispatched !== true) {
+          throw new Error('invalid channel dispatch mail')
+        }
+        this.channelPosts.set(row.meta.message_id, row)
+      }
+    } catch (error) {
+      this.channelPosts.clear()
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        process.stderr.write('discord: could not read channel dispatch mail\n')
+      }
+    }
+  }
+
+  markChannelDispatched(id: string, swarm: string, meta: Record<string, string | undefined>): void {
+    const saved = this.partitions.get(swarm)?.items.get(id)
+    if (!saved?.meta.chat_id) return
+    saved.channelDispatched = true
+    Object.assign(saved.meta, meta)
+    this.channelPosts.set(id, saved)
+    if (this.channelPosts.size > CHANNEL_DISPATCH_HISTORY_LIMIT) {
+      this.channelPosts.delete(this.channelPosts.keys().next().value!)
+    }
+    if (!this.channelFile) return
+    try {
+      mkdirSync(dirname(this.channelFile), { recursive: true })
+      const tmp = this.channelFile + '.tmp'
+      writeFileSync(tmp, JSON.stringify([...this.channelPosts.values()]) + '\n', { mode: 0o600 })
+      renameSync(tmp, this.channelFile)
+    } catch {
+      process.stderr.write('discord: could not save channel dispatch mail\n')
+    }
+  }
 
   remember(content: string, meta: { message_id?: string; from_human?: string }, swarm = 'default'): void {
     const id = meta.message_id
@@ -94,6 +142,8 @@ export class HumanMail {
   }
 
   get(id: string, swarm?: string): SavedHumanMail | undefined {
+    const channelPost = this.channelPosts.get(id)
+    if (channelPost && (swarm === undefined || channelPost.swarm === swarm)) return channelPost
     if (swarm !== undefined) return this.partitions.get(swarm)?.items.get(id)
     for (const part of this.partitions.values()) {
       const hit = part.items.get(id)
