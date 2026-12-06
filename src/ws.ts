@@ -3490,7 +3490,9 @@ function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: st
     return
   }
   const seat = saved.meta.chat_id && deps.channelDispatch?.seat(saved.meta.chat_id)
-  if (seat ? (!local || seat !== me || saved.dispatcher !== me) : !global) {
+  // The current assignment owns pending channel-routed posts after a seat handoff.
+  const allowed = saved.channelDispatched ? local && seat === me : !seat && global
+  if (!allowed) {
     sendToolResult(ws, requestId, false, 'only the dispatcher can re-deliver a human message')
     return
   }
@@ -3666,8 +3668,7 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
     const live = native ? !!nativeConnection(deps.inboxes!, native) : liveSession(deps, channelSeat)
     const saved = deps.humanMail?.get(meta.message_id, effectiveSwarm)
     if (live && saved && deliver(deps, channelSeat, content, { ...meta, ...replyMeta, to: channelSeat, routed: 'dispatcher' })) {
-      saved.dispatcher = channelSeat
-      Object.assign(saved.meta, replyMeta)
+      deps.humanMail?.markChannelDispatched(meta.message_id, effectiveSwarm, replyMeta)
       deps.unread?.bump(pool.filter(name => name !== channelSeat))
       deps.onRouteNote?.(`routed to ${channelSeat}`)
       return [channelSeat]

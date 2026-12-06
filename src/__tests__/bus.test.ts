@@ -518,6 +518,50 @@ describe('human bus messages', () => {
     ])
   })
 
+  test('the current channel dispatcher can finish a previous seat’s routed post after restart', async () => {
+    const former = 'codex@mac:former'
+    const current = 'opencode@mac:current'
+    const worker = 'agy@mac:worker'
+    const dir = await mkdtemp(join(tmpdir(), 'channel-dispatch-handoff-'))
+    const path = join(dir, 'channel-dispatch-mail.json')
+    const before = deps({
+      channelDispatch: new ChannelDispatch(new Map([['topic', former], ['other', former]])),
+      humanMail: new HumanMail(path),
+    })
+    const initial = createWsHandlers(before)
+    register(initial, former)
+    register(initial, worker)
+    const post = (id: string, channel: string, body: string) =>
+      routeHumanBusMessage(body, { message_id: id, chat_id: channel, from_human: 'true', from: 'human' },
+        sessions, [former, worker], before)
+    expect(post('pending', 'topic', 'original text')).toEqual([former])
+    expect(post('foreign', 'other', 'other channel')).toEqual([former])
+    expect(post('direct', 'topic', `@${worker} directly addressed`)).toEqual([worker])
+
+    sessions = new SessionManager()
+    const after = deps({
+      channelDispatch: new ChannelDispatch(new Map([['topic', current], ['other', former]])),
+      humanMail: new HumanMail(path),
+    })
+    const h = createWsHandlers(after)
+    const oldSeat = register(h, former)
+    const newSeat = register(h, current)
+    const recipient = register(h, worker)
+    const dispatch = (ws: MockWs, id: string) => {
+      h.message(ws, JSON.stringify({ type: 'dispatch', requestId: id, messageId: id, to: [worker] }))
+      return msgs(ws).at(-1)?.success
+    }
+    expect(dispatch(oldSeat, 'pending')).toBe(false)
+    expect(dispatch(newSeat, 'foreign')).toBe(false)
+    expect(dispatch(newSeat, 'direct')).toBe(false)
+    expect(dispatch(newSeat, 'pending')).toBe(true)
+    const delivered = msgs(recipient).filter(frame => frame.content === 'original text')
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0].meta).toMatchObject({
+      chat_id: 'topic', message_id: 'pending', question_id: 'pending', from_human: 'true', from: 'human',
+    })
+  })
+
   test('when the dispatcher is offline, the channel owner gets the original human message', () => {
     const d = deps({ dispatcher: 'offline@nowhere', channelOwners: new Map([['bus1', 'agy@nas642:src']]) })
     const h = createWsHandlers(d)
