@@ -243,6 +243,7 @@ async function busGuild(): Promise<Guild> {
 let wsDepsRef: Parameters<typeof createWsHandlers>[0]
 let routeError: string | undefined
 let routeNote: string | undefined
+const dispatchExclude = new Set((process.env.DISCORD_DISPATCH_EXCLUDE ?? '').split(',').map(name => name.trim()).filter(Boolean))
 const cheapDispatch = (() => {
   try { return configuredCheapDispatch(STATE_DIR, process.env) } catch {
     process.stderr.write('cheap dispatch: could not open local state, using legacy routing\n')
@@ -342,6 +343,7 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   onRoutingError: (message: string) => { routeError = message },
   onRouteNote: (message: string) => { routeNote = message },
   cheapDispatch,
+  dispatchExclude,
   onAsyncRouteNote: (meta, message) => {
     if (!meta.chat_id || !meta.message_id) return
     const id = meta.message_id

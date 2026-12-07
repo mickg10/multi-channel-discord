@@ -518,6 +518,33 @@ describe('human bus messages', () => {
     ])
   })
 
+  test('dispatch exclusions reject mixed target lists while exact posts still deliver', async () => {
+    const coordinator = 'agy@mac:coordinator'
+    const excluded = 'claude@nas642:src'
+    const eligible = 'codex@mac:recipient'
+    const d = deps({
+      channelDispatch: new ChannelDispatch(new Map([['topic', coordinator]])),
+      dispatchExclude: new Set([excluded]), humanMail: new HumanMail(),
+    })
+    const h = createWsHandlers(d)
+    const owner = register(h, coordinator)
+    const restricted = register(h, excluded)
+    const recipient = register(h, eligible)
+    const meta = { chat_id: 'topic', message_id: 'human', from_human: 'true' }
+    expect(routeHumanBusMessage('Please review.', meta, sessions, undefined, d)).toEqual([coordinator])
+    h.message(owner, JSON.stringify({ type: 'dispatch', requestId: 'dispatch', messageId: 'human', to: [eligible, excluded] }))
+    expect(msgs(owner).at(-1)).toMatchObject({
+      success: false, data: `dispatch_excluded: ${excluded} is reachable by name only`,
+    })
+    expect(msgs(restricted).some(frame => frame.type === 'message')).toBe(false)
+    expect(msgs(recipient).some(frame => frame.type === 'message')).toBe(false)
+    h.message(recipient, JSON.stringify({ type: 'busPost', to: excluded, text: 'Direct agent post' }))
+    await Bun.sleep(20)
+    expect(msgs(restricted).some(frame => frame.content === 'Direct agent post')).toBe(true)
+    expect(routeHumanBusMessage(`@${excluded} Direct human post`, meta, sessions, undefined, d)).toEqual([excluded])
+    expect(msgs(restricted).some(frame => frame.content === 'Direct human post')).toBe(true)
+  })
+
   test('the current channel dispatcher can finish a previous seat’s routed post after restart', async () => {
     const former = 'codex@mac:former'
     const current = 'opencode@mac:current'
