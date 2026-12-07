@@ -225,7 +225,7 @@ Set `DISCORD_CHANNEL_DISPATCHERS` to comma-separated `channelId=session` pairs u
 
 The assigned dispatcher or an admin can call `channel_dispatch(channel="<Discord channel ID>", mode="on"|"off")`. A configured channel starts on. Untargeted human posts wake its dispatcher, which can call `dispatch(message_id=..., to=[...])` with the original post ID. Off mode and an unavailable dispatcher both route untargeted posts to live interactive subscribers in the channel's normal audience. The saved mode resumes when the dispatcher reconnects. Explicit addresses and replies bound to an agent keep their usual routing.
 
-Set `DISCORD_DISPATCH_EXCLUDE` to a comma-separated list of exact session names to exclude from `dispatch`, cheap dispatch, and legacy dispatcher fallback. Address those sessions directly by name.
+Set `DISCORD_DISPATCH_EXCLUDE` to a comma-separated list of exact session names to exclude from `dispatch`, cheap dispatch, and legacy dispatcher fallback. Exact-name addressing and explicit `DISCORD_CHANNEL_OWNERS` assignments for the post’s own channel still apply.
 
 The router stores changes in `$DISCORD_STATE_DIR/channel-dispatch.json` and logs each successful toggle with its channel, mode, and caller. It keeps the last 200 posts routed to channel dispatchers in `$DISCORD_STATE_DIR/channel-dispatch-mail.json` so a replacement dispatcher can re-deliver them after a router restart.
 

@@ -3256,10 +3256,12 @@ function oneHumanTarget(deps: Readonly<WsDeps> | undefined, meta: ChannelMeta, n
   if (deps?.swarmConfig?.isConfigured() && deps.swarmConfig.candidatesFor(DEFAULT_SWARM).length > 0) {
     return undefined
   }
+  const owner = meta.chat_id ? deps?.channelOwners?.get(meta.chat_id) : undefined
+  // An excluded seat may still be explicitly assigned to this channel.
+  if (owner && deps?.dispatchExclude?.has(owner) && names.includes(owner)) return owner
   const dispatcher = deps?.dispatcher
   if (dispatcher && !deps?.dispatchExclude?.has(dispatcher) && names.includes(dispatcher)) return dispatcher
-  const owner = meta.chat_id ? deps?.channelOwners?.get(meta.chat_id) : undefined
-  if (owner && !deps?.dispatchExclude?.has(owner) && names.includes(owner)) return owner
+  if (owner && names.includes(owner)) return owner
   return undefined
 }
 
@@ -3279,7 +3281,8 @@ function dispatchHolder(deps: Readonly<WsDeps>, name: string): string | undefine
 function dispatchFallback(deps: Readonly<WsDeps>, job: DispatchMail): string {
   const names = deps.swarmConfig?.isConfigured() ? swarmMembers(deps, job.swarm) : allNames(deps)
   const owner = deps.cheapDispatch!.model.owner
-  return oneHumanTarget(deps, job.meta, names, job.swarm) ?? (deps.dispatchExclude?.has(owner) ? '' : owner)
+  const eligible = names.filter(name => !deps.dispatchExclude?.has(name))
+  return oneHumanTarget(deps, job.meta, eligible, job.swarm) ?? (deps.dispatchExclude?.has(owner) ? '' : owner)
 }
 
 function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result: DispatchResult, bouncing = false): string {
@@ -3695,7 +3698,7 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
   }
   if (!channelSeat && deps?.cheapDispatch?.enabled && deps.inboxes && meta.from_human === 'true' && meta.message_id && meta.chat_id) {
     const owner = deps.channelOwners?.get(meta.chat_id)
-    if (!owner || owner === deps.cheapDispatch.model.owner || deps.dispatchExclude?.has(owner)) {
+    if (!owner || (owner === deps.cheapDispatch.model.owner && !deps.dispatchExclude?.has(owner))) {
       return routeCheapDispatch(deps, {
         id: meta.message_id, swarm: effectiveSwarm, text: content, meta: { ...meta, ...replyMeta },
       }, members, pool)

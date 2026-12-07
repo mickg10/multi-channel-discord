@@ -90,11 +90,28 @@ test('flag-off parity and non-default channel owner preserve legacy routing', ()
   }
 })
 
+test('an excluded explicit channel owner still receives untagged posts in its channel', () => {
+  for (const owner of ['claude@nas642:src', defaultOwner]) {
+    for (const enabled of [true, false]) {
+      const f = fixture({
+        enabled, channelOwner: owner, dispatcher: legacy, dispatchExclude: new Set([owner]),
+        fetch: async () => { throw new Error('an explicitly assigned channel should bypass cheap dispatch') },
+      })
+      const assigned = f.connect(owner)
+      const legacyDispatcher = f.connect(legacy)
+      expect(f.route()).toEqual([owner])
+      expect(assigned.mail()).toHaveLength(1)
+      expect(legacyDispatcher.mail()).toHaveLength(0)
+      expect(f.logs).toHaveLength(0)
+    }
+  }
+})
+
 test('cheap dispatch excludes roster picks, owner hints, and legacy fallbacks', async () => {
   const excluded = 'claude@nas642:src'
   let prompt = ''
   const f = fixture({
-    dispatcher: excluded, channelOwner: excluded, dispatchExclude: new Set([excluded]),
+    dispatcher: excluded, dispatchExclude: new Set([excluded]),
     fetch: async (_url, options) => {
       prompt = JSON.parse(String(options?.body)).messages[0].content
       return response(excluded)
