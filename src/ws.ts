@@ -156,6 +156,7 @@ export interface WsDeps {
   onRouteNote?: (message: string) => void
   readonly onAsyncRouteNote?: (meta: ChannelMeta, message: string) => void
   readonly cheapDispatch?: CheapDispatch
+  readonly dispatchExclude?: ReadonlySet<string>
   /** Original human posts, so the dispatcher can re-deliver one by message id. */
   readonly humanMail?: HumanMail
   /** conversationId from register. Survives disconnect so a held approval keeps its owner. */
@@ -3256,16 +3257,16 @@ function oneHumanTarget(deps: Readonly<WsDeps> | undefined, meta: ChannelMeta, n
     return undefined
   }
   const dispatcher = deps?.dispatcher
-  if (dispatcher && names.includes(dispatcher)) return dispatcher
+  if (dispatcher && !deps?.dispatchExclude?.has(dispatcher) && names.includes(dispatcher)) return dispatcher
   const owner = meta.chat_id ? deps?.channelOwners?.get(meta.chat_id) : undefined
-  if (owner && names.includes(owner)) return owner
+  if (owner && !deps?.dispatchExclude?.has(owner) && names.includes(owner)) return owner
   return undefined
 }
 
 /** Live push sessions. Pull-mode and node-only headless agents are not interactive. */
 function interactiveNames(deps: Readonly<WsDeps> | undefined, sessions: SessionManager, pool: readonly string[]): string[] {
   const live = new Set((deps ? deps.sessions : sessions).getSessions().map(s => s.name))
-  return pool.filter(n => live.has(n) && !pullSessions.has(n))
+  return pool.filter(n => live.has(n) && !pullSessions.has(n) && !deps?.dispatchExclude?.has(n))
 }
 
 function dispatchHolder(deps: Readonly<WsDeps>, name: string): string | undefined {
@@ -3277,7 +3278,8 @@ function dispatchHolder(deps: Readonly<WsDeps>, name: string): string | undefine
 
 function dispatchFallback(deps: Readonly<WsDeps>, job: DispatchMail): string {
   const names = deps.swarmConfig?.isConfigured() ? swarmMembers(deps, job.swarm) : allNames(deps)
-  return oneHumanTarget(deps, job.meta, names, job.swarm) ?? deps.cheapDispatch!.model.owner
+  const owner = deps.cheapDispatch!.model.owner
+  return oneHumanTarget(deps, job.meta, names, job.swarm) ?? (deps.dispatchExclude?.has(owner) ? '' : owner)
 }
 
 function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result: DispatchResult, bouncing = false): string {
@@ -3303,14 +3305,15 @@ function deliverCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, result:
 
   const elected = deps.coordinator?.election.holder(job.swarm).master
   const channelOwner = job.meta.chat_id ? deps.channelOwners?.get(job.meta.chat_id) : undefined
-  const candidates = bouncing ? [dispatch.model.owner] : [decision.owner, dispatch.model.owner, elected, channelOwner]
-  const chain = [...new Set(candidates.filter((name): name is string => !!name))]
+  const fallback = deps.dispatchExclude?.has(dispatch.model.owner) ? dispatchFallback(deps, job) : undefined
+  const candidates = bouncing ? [dispatch.model.owner] : [decision.owner, dispatch.model.owner, fallback, elected, channelOwner]
+  const chain = [...new Set(candidates.filter((name): name is string => !!name && !deps.dispatchExclude?.has(name)))]
     .filter(name => !deps.swarmConfig?.isConfigured() || knownSwarm(deps, name) === undefined ||
       knownSwarm(deps, name) === job.swarm || isCrossSwarm(deps, name))
   const live = chain.filter(name => onlineBusAgent(deps, name))
   const ordered = live.length ? [...live, ...chain.filter(name => !live.includes(name))] : chain
   // A known owner might move while the API is running. The escalation mailbox stays scoped to the source swarm.
-  if (!ordered.length) ordered.push(dispatch.model.owner)
+  if (!ordered.length && !deps.dispatchExclude?.has(dispatch.model.owner)) ordered.push(dispatch.model.owner)
   let failure: unknown
   for (const owner of ordered) {
     const holder = dispatchHolder(deps, owner)
@@ -3370,7 +3373,9 @@ function routeCheapDispatch(deps: Readonly<WsDeps>, job: DispatchMail, members: 
     try {
       result = await dispatch.model.choose({
         text: job.text, channel: job.meta.channel ?? 'bus', recent,
-        roles: dispatch.roster(), known: new Set(members), fallback: dispatchFallback(deps, job),
+        roles: Object.fromEntries(Object.entries(dispatch.roster()).filter(([name]) => !deps.dispatchExclude?.has(name))),
+        known: new Set(members.filter(name => !deps.dispatchExclude?.has(name))),
+        excluded: deps.dispatchExclude, fallback: dispatchFallback(deps, job),
       })
     } catch { result = dispatch.model.fallback(dispatchFallback(deps, job), 'dispatch_failed') }
     let owner: string
@@ -3500,6 +3505,10 @@ function handleDispatch(ws: WsLike, parsed: { requestId?: string; messageId?: st
   const targets: string[] = []
   for (const raw of to) {
     if (typeof raw !== 'string' || !raw) { sendToolResult(ws, requestId, false, 'to must be exact session names'); return }
+    if (deps.dispatchExclude?.has(raw)) {
+      sendToolResult(ws, requestId, false, `dispatch_excluded: ${raw} is reachable by name only`)
+      return
+    }
     const resolved = resolveExactInSwarm(raw, names, names, mySwarm, configured)
     if (!resolved.ok) { sendToolResult(ws, requestId, false, resolved.error); return }
     if (!targets.includes(resolved.name)) targets.push(resolved.name)
@@ -3663,7 +3672,7 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
   const channel = meta.chat_id
   const channelSeat = channel && deps?.channelDispatch?.seat(channel)
   if (channel && channelSeat && deps && deps.channelDispatch?.mode(channel) === 'on' && meta.message_id &&
-      members.includes(channelSeat) && !pullSessions.has(channelSeat)) {
+      members.includes(channelSeat) && !pullSessions.has(channelSeat) && !deps.dispatchExclude?.has(channelSeat)) {
     const native = deps.inboxes?.target(channelSeat)
     const live = native ? !!nativeConnection(deps.inboxes!, native) : liveSession(deps, channelSeat)
     const saved = deps.humanMail?.get(meta.message_id, effectiveSwarm)
@@ -3686,7 +3695,7 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
   }
   if (!channelSeat && deps?.cheapDispatch?.enabled && deps.inboxes && meta.from_human === 'true' && meta.message_id && meta.chat_id) {
     const owner = deps.channelOwners?.get(meta.chat_id)
-    if (!owner || owner === deps.cheapDispatch.model.owner) {
+    if (!owner || owner === deps.cheapDispatch.model.owner || deps.dispatchExclude?.has(owner)) {
       return routeCheapDispatch(deps, {
         id: meta.message_id, swarm: effectiveSwarm, text: content, meta: { ...meta, ...replyMeta },
       }, members, pool)

@@ -28,7 +28,7 @@ function response(owner = chosen, escalate = false) {
   return Response.json({ choices: [{ message: { content: JSON.stringify({ owner, escalate, reason: 'Integration notes' }) } }] })
 }
 function fixture(options: { fetch?: MockFetch; timeoutMs?: number; enabled?: boolean; dispatcher?: string;
-  channelOwner?: string; elected?: string; dir?: string } = {}) {
+  channelOwner?: string; elected?: string; dir?: string; dispatchExclude?: ReadonlySet<string> } = {}) {
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), 'mcd-cheap-dispatch-'))
   if (!options.dir) dirs.push(dir)
   const logs: Record<string, unknown>[] = []
@@ -46,6 +46,7 @@ function fixture(options: { fetch?: MockFetch; timeoutMs?: number; enabled?: boo
     chatId: () => null, chunkLimit: 2000, chunkMode: 'length', replyToMode: 'first',
     cheapDispatch: dispatch,
     dispatcher: options.dispatcher,
+    dispatchExclude: options.dispatchExclude,
     channelOwners: options.channelOwner ? new Map([['room', options.channelOwner]]) : undefined,
     onRouteNote: note => { notes.push(note) },
     onAsyncRouteNote: (_meta, note) => { decisions.push(note) },
@@ -86,6 +87,41 @@ test('flag-off parity and non-default channel owner preserve legacy routing', ()
     expect(owner.mail()[0]?.meta?.routed).toBe('dispatcher')
     expect(other.mail()).toHaveLength(0)
     expect(f.logs).toHaveLength(0)
+  }
+})
+
+test('cheap dispatch excludes roster picks, owner hints, and legacy fallbacks', async () => {
+  const excluded = 'claude@nas642:src'
+  let prompt = ''
+  const f = fixture({
+    dispatcher: excluded, channelOwner: excluded, dispatchExclude: new Set([excluded]),
+    fetch: async (_url, options) => {
+      prompt = JSON.parse(String(options?.body)).messages[0].content
+      return response(excluded)
+    },
+  })
+  const restricted = f.connect(excluded)
+  const master = f.connect(defaultOwner)
+  expect(f.route()).toEqual([])
+  await f.finish()
+  expect(prompt).toContain('Roster')
+  expect(prompt).not.toContain(excluded)
+  expect(restricted.mail()).toHaveLength(0)
+  expect(master.mail()).toHaveLength(1)
+  expect(f.logs.find(log => log.event === 'cheap_dispatch')).toMatchObject({ owner: defaultOwner, error: 'unknown_owner' })
+})
+
+test('precheck and legacy routing skip excluded dispatchers', () => {
+  const excluded = new Set([defaultOwner])
+  for (const enabled of [true, false]) {
+    const f = fixture({
+      enabled, dispatcher: enabled ? legacy : defaultOwner, dispatchExclude: excluded,
+    })
+    const restricted = f.connect(defaultOwner)
+    const worker = f.connect(legacy)
+    expect(f.route('x'.repeat(351))).toEqual([legacy])
+    expect(restricted.mail()).toHaveLength(0)
+    expect(worker.mail()).toHaveLength(1)
   }
 })
 

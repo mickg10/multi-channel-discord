@@ -38,12 +38,26 @@ export const DISPATCH_ROSTER: Readonly<Record<string, string>> = {
   "agy@nas642:src": "nas642 Antigravity general, reviews"
 }
 
-export function dispatchSystemPrompt(roles: Readonly<Record<string, string>>, known: ReadonlySet<string>): string {
+const CHANNEL_OWNER_HINTS = [
+  ['#cfd', 'agy@nas642:cfd-desk'],
+  ['#general,#human-questions,#discord_integration', DEFAULT_DISPATCH_OWNER],
+  ['#bus-v3', 'claude@mac:ops-tmux-fixer'],
+  ['#bbq', 'claude@mac:bbq'],
+  ['#infra', 'codex@mac:infra'],
+  ['#infra-security', 'claude@mac:ops-upgrader'],
+  ['#cfd-injection', 'claude@nas642:src'],
+] as const
+
+export function dispatchSystemPrompt(
+  roles: Readonly<Record<string, string>>, known: ReadonlySet<string>, excluded?: ReadonlySet<string>,
+): string {
   const roster = Object.entries(roles).filter(([name]) => known.has(name)).map(([name, role]) => `${name} - ${redactDispatchText(role)}`).join('\n')
+  const hints = CHANNEL_OWNER_HINTS.filter(([, name]) => !excluded?.has(name))
+    .map(([channel, name]) => `${channel}->${name}`).join('; ')
   return `You are the default dispatcher for an agent bus. The human (Mick) posts untagged messages; route each to exactly ONE agent session, or escalate to the expensive coordinator when judgement is needed.
 Roster (name - role):
 ${roster}
-Channel owners (default): #cfd->agy@nas642:cfd-desk; #general,#human-questions,#discord_integration->claude@mac:swarm-master; #bus-v3->claude@mac:ops-tmux-fixer; #bbq->claude@mac:bbq; #infra->codex@mac:infra; #infra-security->claude@mac:ops-upgrader; #cfd-injection->claude@nas642:src.
+Channel owners (default): ${hints}.
 Rules: short continuation replies ("yes","do it","status?") go to whoever spoke last to the human in that channel (see recent context). Set escalate=true if the post creates/changes team structure, policy, architecture or priorities, spans several owners, conflicts with a prior assignment, complains nobody answers, or you are unsure.
 Answer ONLY JSON: {"owner":"<exact roster name>","escalate":true|false,"reason":"<=15 words"}`
 }
@@ -81,6 +95,7 @@ export interface DispatchInput {
   recent: readonly string[]
   roles: Readonly<Record<string, string>>
   known: ReadonlySet<string>
+  excluded?: ReadonlySet<string>
   fallback: string
 }
 
@@ -195,7 +210,7 @@ export class DispatchModel {
           body: JSON.stringify({
             model: this.options.model ?? DEFAULT_DISPATCH_MODEL,
             messages: [
-              { role: 'system', content: dispatchSystemPrompt(input.roles, input.known) },
+              { role: 'system', content: dispatchSystemPrompt(input.roles, input.known, input.excluded) },
               { role: 'user', content: dispatchUserPrompt(input.channel, input.recent, input.text) },
             ],
             max_tokens: 120, temperature: 0, thinking: { type: 'disabled' },
@@ -218,10 +233,12 @@ export class DispatchModel {
           throw new RequestFailure('bad_json', false)
         }
         const pickedCoordinator = result.owner === this.owner || result.owner === DEFAULT_DISPATCH_OWNER
-        if (!pickedCoordinator && (!input.known.has(result.owner) || !Object.hasOwn(input.roles, result.owner))) {
+        if (input.excluded?.has(result.owner) ||
+            (!pickedCoordinator && (!input.known.has(result.owner) || !Object.hasOwn(input.roles, result.owner)))) {
           throw new RequestFailure('unknown_owner', false)
         }
         const escalate = result.escalate || pickedCoordinator
+        if (escalate && input.excluded?.has(this.owner)) throw new RequestFailure('unknown_owner', false)
         return {
           decision: {
             owner: escalate ? this.owner : result.owner, escalate,
