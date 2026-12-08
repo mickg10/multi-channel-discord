@@ -62,7 +62,7 @@ interface Peer {
   close(): void
 }
 
-async function makeSeedWorld(cfgObj: unknown, opts: { withCoordinator?: boolean } = {}) {
+async function makeSeedWorld(cfgObj: unknown, opts: { withCoordinator?: boolean; humanInPlaceSwarms?: ReadonlySet<string> } = {}) {
   resetBusRateLimit()
   const dir = tempDir()
   const swarmConfig = SwarmConfig.fromObject(cfgObj)
@@ -137,6 +137,7 @@ async function makeSeedWorld(cfgObj: unknown, opts: { withCoordinator?: boolean 
     },
     busChannelId: bus.id,
     humanChannelId: human.id,
+    humanInPlaceSwarms: opts.humanInPlaceSwarms,
     subs,
     agentChannels,
     knownSwarm: name => knownSwarm(depsRef, name),
@@ -210,6 +211,7 @@ async function makeSeedWorld(cfgObj: unknown, opts: { withCoordinator?: boolean 
     replyToMode: 'first',
     busChannelId: bus.id,
     humanChannelId: human.id,
+    humanInPlaceSwarms: opts.humanInPlaceSwarms,
     subs,
     channelOps,
     inboxes,
@@ -253,6 +255,22 @@ async function makeSeedWorld(cfgObj: unknown, opts: { withCoordinator?: boolean 
 }
 
 describe('§11 seed bridge, crossAddress isolation, reserved bridge, and fault controls', () => {
+  test('human posts from a cross-swarm operator stay in an opted-in topic', async () => {
+    const operator = 'claude@mac:ops'
+    const w = await makeSeedWorld({
+      swarms: { seed: {}, test1: {} },
+      crossSwarm: [operator],
+    }, { humanInPlaceSwarms: new Set(['test1']) })
+    const peer = w.connect(operator, 'agents', 'operator')
+    const generalId = w.swarmChannels.generalChannelId('test1')!
+    const topic = w.makeChannel({ name: 'private-topic', parentId: w.channels.get(generalId)!.parentId })
+    peer.send({ type: 'channelPost', channel: topic.id, to: 'human', text: 'Private human reply', requestId: 'private' })
+    await tick(30)
+    expect(peer.frames.find(frame => frame.requestId === 'private')?.success).toBe(true)
+    expect(w.sent.filter(post => post.content.includes('Private human reply')).map(post => post.chatId)).toEqual([topic.id])
+    expect(w.swarmChannels.bridgeChannelId(SEED_SWARM)).toBeUndefined()
+  })
+
   test('Blocker 1: crossSwarm still rejects non-default candidates; crossAddress grants ONLY exact to=<name> across swarms', async () => {
     // crossSwarm MUST NOT include a non-default candidate
     expect(() => parseSwarmConfig({
