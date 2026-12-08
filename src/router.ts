@@ -48,6 +48,7 @@ const BUS_CHANNEL = process.env.DISCORD_BUS_CHANNEL || undefined
 const BUS_MAX_PER_MIN = parseInt(process.env.DISCORD_BUS_MAX_PER_MIN ?? '12', 10)
 // Channel where agents' to="human" posts land (questions / approvals for the human).
 const HUMAN_CHANNEL = process.env.DISCORD_HUMAN_CHANNEL || undefined
+const humanInPlaceSwarms = new Set((process.env.DISCORD_HUMAN_IN_PLACE_SWARMS ?? '').split(',').map(swarm => swarm.trim()).filter(Boolean))
 // Per-node secrets: ${STATE_DIR}/node-secrets.json = { "<node>": "<sha256 hex of its secret>" },
 // re-read on every node registration (no restart needed to add or rotate one).
 const REQUIRE_NODE_SECRET = process.env.DISCORD_REQUIRE_NODE_SECRET === '1'
@@ -328,6 +329,7 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   nodeSecrets: nodeSecretsProvider,
   gatewayAliasHosts: gatewayAliasHostsProvider,
   humanChannelId: HUMAN_CHANNEL,
+  humanInPlaceSwarms,
   rules: rulesProvider,
   unread,
   costs,

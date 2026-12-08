@@ -22,21 +22,23 @@ const standby = 'claude@nas642:pilot-master'
 const worker = 'codex@mac:pilot-worker'
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function pilot(options: { stateDir?: string; configured?: boolean; start?: number } = {}) {
+function pilot(options: { stateDir?: string; configured?: boolean; start?: number; humanInPlaceSwarms?: string[] } = {}) {
   const dir = options.stateDir ?? mkdtempSync(join(tmpdir(), 'swarm-pr4-'))
   if (!options.stateDir) dirs.push(dir)
   let clock = options.start ?? 100
-  const sent: Array<{ content: string; reply?: { messageReference: string }; nonce?: string }> = []
-  const channel = {
+  type DiscordPost = { content: string; reply?: { messageReference: string }; nonce?: string }
+  const sent: Array<DiscordPost & { channelId: string }> = []
+  const channel = (channelId: string) => ({
     isTextBased: () => true,
-    send: async (payload: (typeof sent)[number]) => {
-      sent.push(payload)
+    send: async (payload: DiscordPost) => {
+      sent.push({ ...payload, channelId })
       return { id: String(sent.length) }
     },
     messages: { fetch: async () => sent.map(entry => ({
       content: entry.content, author: { id: 'bot' }, reference: { messageId: entry.reply?.messageReference },
     })) },
-  }
+  })
+  const classifyChannel = (id: string) => ({ kind: 'swarm', swarm: id.slice(0, id.lastIndexOf('-')) })
   const configPath = join(dir, 'swarms-config.json')
   const configData = {
     swarms: { test1: { candidates: [{ alias: primary, priority: 1 }, { alias: standby, priority: 2 }] }, other: {} },
@@ -48,7 +50,7 @@ function pilot(options: { stateDir?: string; configured?: boolean; start?: numbe
     now: () => clock,
     sessions: new SessionManager(),
     history: new ProjectHistory(dir),
-    client: { isReady: () => true, user: { id: 'bot' }, channels: { fetch: async () => channel } } as unknown as WsDeps['client'],
+    client: { isReady: () => true, user: { id: 'bot' }, channels: { fetch: async (id: string) => channel(id) } } as unknown as WsDeps['client'],
     chatId: () => null,
     chunkLimit: 2000, chunkMode: 'length', replyToMode: 'first',
     inboxes: Inboxes.inStateDir(dir),
@@ -56,6 +58,19 @@ function pilot(options: { stateDir?: string; configured?: boolean; start?: numbe
     swarmConfig: config,
     swarmJournal: new SwarmJournal(),
     busChannelId: 'default-general',
+    ...(options.humanInPlaceSwarms && {
+      humanInPlaceSwarms: new Set(options.humanInPlaceSwarms),
+      humanChannelId: 'default-human',
+      swarmChannels: {
+        classifyChannel, resolveChannelSwarm: async (id: string) => classifyChannel(id),
+        generalChannelId: (swarm: string) => swarm + '-general',
+        humanChannelId: (swarm: string) => swarm + '-human',
+        isSwarmReady: () => true, isSwarmCoreChannel: () => undefined,
+      } as unknown as WsDeps['swarmChannels'],
+      channelOps: {
+        resolve: async (name: string, swarm: string) => ({ name, id: swarm + '-' + name }),
+      } as unknown as WsDeps['channelOps'],
+    }),
     dispatcher: worker,
     swarmGeneralChannel: swarm => swarm + '-general',
     coordinator,
@@ -221,6 +236,39 @@ test('restarts hold the incumbent term even if standby reconnects first', async 
   expect(a.work()[0]?.meta).toMatchObject({ message_id: 'during-restart', term: '1' })
   expect(restarted.coordinator.election.holder('test1')).toEqual({ master: primary, term: 1 })
   await tick()
+})
+
+test('listed swarms keep general posts to human in place and skip only the general answer copy', async () => {
+  for (const listed of [true, false]) {
+    const p = pilot({ humanInPlaceSwarms: [listed ? 'test1' : 'other'] })
+    const master = p.connect(primary, 'test1', 'master')
+    const defaultWorker = p.connect('codex@mac:default-worker', 'default')
+    master.send({ type: 'channelPost', channel: 'general', to: 'human', text: 'General reply', requestId: 'channel-general' })
+    master.send({ type: 'busPost', to: 'human', text: 'Bus reply', requestId: 'bus-general' })
+    master.send({ type: 'channelPost', channel: 'topic', to: 'human', text: 'Topic reply', requestId: 'topic' })
+    defaultWorker.send({ type: 'channelPost', channel: 'general', to: 'human', text: 'Default reply', requestId: 'default' })
+    await tick()
+    expect(master.result('channel-general')?.success).toBe(true)
+    expect(master.result('bus-general')?.success).toBe(true)
+    expect(master.result('topic')?.success).toBe(true)
+    expect(defaultWorker.result('default')?.success).toBe(true)
+    const posts = (text: string) => p.sent.filter(message => message.content.endsWith(text))
+    const general = listed ? 'test1-general' : 'test1-human'
+    const prefix = `**[${primary} → human]**` + (listed ? '' : ' (from #general)')
+    expect(posts('General reply')).toEqual([expect.objectContaining({ channelId: general, content: prefix + ' General reply' })])
+    expect(posts('Bus reply')).toEqual([expect.objectContaining({ channelId: general, content: prefix + ' Bus reply' })])
+    expect(posts('Topic reply').map(message => message.channelId).sort()).toEqual(['test1-human', 'test1-topic'])
+    expect(posts('Default reply').map(message => message.channelId)).toEqual(['default-human'])
+
+    // Also cover a saved general post marked for a copy by the coordinator.
+    p.coordinator.accept('test1', 'general-answer', 'Question', { chat_id: 'test1-general', channel: 'general', from_human: 'true' }, true)
+    master.send({ type: 'busPost', requestId: 'answer', to: 'human', answers: 'general-answer', text: 'Coordinator answer', term: 1 })
+    expect(master.result('answer')?.success).toBe(true)
+    await tick()
+    expect(posts('Coordinator answer').map(message => message.channelId))
+      .toEqual(listed ? ['test1-general'] : ['test1-general', 'test1-human'])
+    expect(p.coordinator.get('test1', 'general-answer')?.disposition).toMatchObject({ kind: 'answered', published: true })
+  }
 })
 
 test('committed answers survive expired nonce replay without re-offer or blind duplicate', async () => {
