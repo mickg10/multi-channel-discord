@@ -137,7 +137,6 @@ async function makeSeedWorld(cfgObj: unknown, opts: { withCoordinator?: boolean;
     },
     busChannelId: bus.id,
     humanChannelId: human.id,
-    humanInPlaceSwarms: opts.humanInPlaceSwarms,
     subs,
     agentChannels,
     knownSwarm: name => knownSwarm(depsRef, name),
