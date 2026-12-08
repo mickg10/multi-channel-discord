@@ -22,7 +22,7 @@ const standby = 'claude@nas642:pilot-master'
 const worker = 'codex@mac:pilot-worker'
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function pilot(options: { stateDir?: string; configured?: boolean; start?: number; humanInPlaceSwarms?: string[] } = {}) {
+function pilot(options: { stateDir?: string; configured?: boolean; start?: number; humanInPlaceSwarms?: string[]; failHumanCopy?: boolean } = {}) {
   const dir = options.stateDir ?? mkdtempSync(join(tmpdir(), 'swarm-pr4-'))
   if (!options.stateDir) dirs.push(dir)
   let clock = options.start ?? 100
@@ -31,6 +31,7 @@ function pilot(options: { stateDir?: string; configured?: boolean; start?: numbe
   const channel = (channelId: string) => ({
     isTextBased: () => true,
     send: async (payload: DiscordPost) => {
+      if (options.failHumanCopy && channelId === 'test1-human') throw new Error('fixture copy failed')
       sent.push({ ...payload, channelId })
       return { id: String(sent.length) }
     },
@@ -238,7 +239,7 @@ test('restarts hold the incumbent term even if standby reconnects first', async 
   await tick()
 })
 
-test('listed swarms keep general posts to human in place and skip only the general answer copy', async () => {
+test('listed swarms keep posts to human and coordinator answers in their original channel', async () => {
   for (const listed of [true, false]) {
     const p = pilot({ humanInPlaceSwarms: [listed ? 'test1' : 'other'] })
     const master = p.connect(primary, 'test1', 'master')
@@ -257,18 +258,48 @@ test('listed swarms keep general posts to human in place and skip only the gener
     const prefix = `**[${primary} → human]**` + (listed ? '' : ' (from #general)')
     expect(posts('General reply')).toEqual([expect.objectContaining({ channelId: general, content: prefix + ' General reply' })])
     expect(posts('Bus reply')).toEqual([expect.objectContaining({ channelId: general, content: prefix + ' Bus reply' })])
-    expect(posts('Topic reply').map(message => message.channelId).sort()).toEqual(['test1-human', 'test1-topic'])
+    expect(posts('Topic reply').map(message => message.channelId).sort())
+      .toEqual(listed ? ['test1-topic'] : ['test1-human', 'test1-topic'])
     expect(posts('Default reply').map(message => message.channelId)).toEqual(['default-human'])
 
-    // Also cover a saved general post marked for a copy by the coordinator.
-    p.coordinator.accept('test1', 'general-answer', 'Question', { chat_id: 'test1-general', channel: 'general', from_human: 'true' }, true)
-    master.send({ type: 'busPost', requestId: 'answer', to: 'human', answers: 'general-answer', text: 'Coordinator answer', term: 1 })
-    expect(master.result('answer')?.success).toBe(true)
-    await tick()
-    expect(posts('Coordinator answer').map(message => message.channelId))
-      .toEqual(listed ? ['test1-general'] : ['test1-general', 'test1-human'])
-    expect(p.coordinator.get('test1', 'general-answer')?.disposition).toMatchObject({ kind: 'answered', published: true })
+    // Exercise topic copies and a saved general post marked for a coordinator copy.
+    for (const channel of ['general', 'topic']) {
+      const id = channel + '-answer'
+      const chatId = 'test1-' + channel
+      const answer = 'Coordinator answer for ' + channel
+      p.coordinator.accept('test1', id, 'Question', { chat_id: chatId, channel, from_human: 'true' }, true)
+      master.send({ type: 'busPost', requestId: id, to: 'human', answers: id, text: answer, term: 1 })
+      expect(master.result(id)?.success).toBe(true)
+      await tick()
+      expect(posts(answer).map(message => message.channelId))
+        .toEqual(listed ? [chatId] : [chatId, 'test1-human'])
+      expect(p.coordinator.get('test1', id)?.disposition).toMatchObject({ kind: 'answered', published: true })
+    }
   }
+})
+
+test('opting in suppresses a pending copy from before the routing policy changed', async () => {
+  const before = pilot({ humanInPlaceSwarms: ['other'], failHumanCopy: true })
+  const post = { type: 'channelPost', channel: 'topic', to: 'human', text: 'Private reply', publish_id: 'prior', requestId: 'prior' }
+  const initial = before.connect(worker)
+  initial.send(post)
+  await tick()
+  expect(JSON.parse(initial.result('prior')!.data!)).toMatchObject({ copy: 'failed' })
+  expect(before.sent.map(message => message.channelId)).toEqual(['test1-topic'])
+
+  const after = pilot({ stateDir: before.dir, humanInPlaceSwarms: ['test1'] })
+  const sender = after.connect(worker)
+  sender.send({ ...post, channel: 'general', requestId: 'retry' })
+  await tick()
+  expect(JSON.parse(sender.result('retry')!.data!)).toEqual({ publish_id: 'prior', committed: [] })
+  expect(after.sent).toEqual([])
+
+  const reopened = pilot({ stateDir: before.dir, humanInPlaceSwarms: ['other'] })
+  const later = reopened.connect(worker)
+  later.send({ ...post, requestId: 'retry-after-config-change' })
+  await tick()
+  expect(later.result('retry-after-config-change')?.success).toBe(true)
+  expect(reopened.sent).toEqual([])
 })
 
 test('committed answers survive expired nonce replay without re-offer or blind duplicate', async () => {

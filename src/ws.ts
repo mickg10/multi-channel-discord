@@ -297,10 +297,6 @@ function swarmHumanId(deps: Readonly<WsDeps>, swarm: string): string | undefined
   return deps.swarmChannels?.humanChannelId(swarm)
 }
 
-function keepHumanPostInGeneral(deps: Readonly<WsDeps>, swarm: string, channelId: string): boolean {
-  return deps.humanInPlaceSwarms?.has(swarm) === true && channelId === swarmGeneralId(deps, swarm)
-}
-
 export type SeedFaultKind = 'unknown_swarm' | 'cross_swarm' | 'undeliverable'
 export const SEED_FAULT_RATE_LIMIT_MS = 10 * 60_000
 export const SEED_FAULT_GLOBAL_CAP = 20
@@ -883,7 +879,7 @@ export function createSwarmCoordinator(stateDir: string, getDeps: () => Readonly
       if (channel?.kind === 'swarm' && channel.swarm !== post.swarm) return 'uncertain'
       const copy = kind === 'answer-copy'
       const human = swarmHumanId(deps, post.swarm)
-      if (copy && (!human || human === chatId || keepHumanPostInGeneral(deps, post.swarm, chatId))) return 'published'
+      if (copy && (!human || human === chatId || deps.humanInPlaceSwarms?.has(post.swarm))) return 'published'
       const destination = copy || kind === 'silent' || kind === 'overdue' || kind === 'uncertain' ? human ?? chatId : chatId
       if (copy) {
         const src = post.meta.channel
@@ -3069,17 +3065,31 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
     }
     const retryRestriction = agentPostError(deps, retry.mirror.where, retry.mirror.from, retry.mirror.label)
     if (retryRestriction) { reply(false, retryRestriction); return }
-    const copyOnly = retry.mirror.copyOnly
-    const attemptKey = JSON.stringify([key, copyOnly ? 'uncommitted' : retry.at])
-    const rememberHome = () => inboxes!.markHomeMirrorStarted(key, retry.at)
-    void tryPublishMirror(deps, retry.mirror, text, files, attemptKey, rememberHome).then(({ messageId, copyId, homeChannel }) => {
+    const mirror = retry.mirror
+    const retryMirror = async () => {
+      const copyOnly = mirror.copyOnly
+      if (copyOnly && deps.humanInPlaceSwarms?.size) {
+        // A pending copy may predate the policy. Check the stored origin even if the retry names another channel.
+        const source = mirror.where === channelId ? { ok: true as const, swarm: channelSwarm }
+          : await assertChannelInSwarm(deps, from, mirror.where)
+        if (!source.ok) { reply(false, source.error); return }
+        if (deps.humanInPlaceSwarms.has(source.swarm)) {
+          inboxes!.commit([], { ...retry, mirror: undefined })
+          reply(true, JSON.stringify(retry.result))
+          return
+        }
+      }
+      const attemptKey = JSON.stringify([key, copyOnly ? 'uncommitted' : retry.at])
+      const rememberHome = () => inboxes!.markHomeMirrorStarted(key, retry.at)
+      const { messageId, copyId, homeChannel } = await tryPublishMirror(deps, mirror, text, files, attemptKey, rememberHome)
       const delivered = copyOnly ? copyId : messageId
       if (delivered) inboxes!.publishMirrored(key, retry.at, delivered, homeChannel)
       const result: PublishResult = delivered ? retry.result : copyOnly
         ? { ...retry.result, copy: 'failed' }
         : { ...retry.result, mirror: 'failed' }
       reply(true, JSON.stringify(result))
-    }).catch(err => reply(false, inboxError(err)))
+    }
+    void retryMirror().catch(err => reply(false, inboxError(err)))
     return
   }
 
@@ -3118,8 +3128,9 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   if (routed.passive) deps.unread?.bump(heard)
   deps.activity?.markPost(from)
 
+  const humanInPlace = toLabel === 'human' && deps.humanInPlaceSwarms?.has(channelSwarm)
   const humanChannel = toLabel === 'human' && chHumanId && chHumanId !== channelId &&
-    !directChannelOwner(deps, channelId) && !keepHumanPostInGeneral(deps, channelSwarm, channelId) ? chHumanId : undefined
+    !directChannelOwner(deps, channelId) && !humanInPlace ? chHumanId : undefined
   const redirect = humanChannel && (!channelName || channelId === chGeneralId)
   const source = channelName ? `#${channelName}` : '#general'
   const where = redirect ? humanChannel : channelId
@@ -3155,7 +3166,7 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   entries.forEach((entry, index) => logCommit(deps, targets[index]!, entry))
   // Prefer a Discord message reference when available, with bounded waiting
   // before delivery to agents. A mirror retry never replays agent transport.
-  const seedMirror = resolveCrossSwarmMirror(deps, from, channelId, channelSwarm, toLabel, targets)
+  const seedMirror = humanInPlace ? null : resolveCrossSwarmMirror(deps, from, channelId, channelSwarm, toLabel, targets)
   if (seedMirror) void mirrorToSeedBridge(deps, seedMirror, text).catch(() => {})
   const activityTerm = coordinatorTerm(deps, ws)
   const attemptKey = JSON.stringify([key, record ? now : 'uncommitted'])
