@@ -133,6 +133,7 @@ export interface WsDeps {
   readonly topicChannelOwners?: ReadonlyMap<string, string>
   /** Channel where every to="human" post lands; everyone receives the human's posts there. */
   readonly humanChannelId?: string
+  readonly humanInPlaceSwarms?: ReadonlySet<string>
   /** Bus rules sent once to every session on (first) register. */
   readonly rules?: () => { text: string; seen(name: string): boolean; markSeen(name: string): void } | null
   /** Passive chatter. Not the durable inbox, and not saved across a router restart. */
@@ -294,6 +295,10 @@ function swarmGeneralId(deps: Readonly<WsDeps>, swarm: string): string | undefin
 function swarmHumanId(deps: Readonly<WsDeps>, swarm: string): string | undefined {
   if (swarm === DEFAULT_SWARM) return deps.humanChannelId
   return deps.swarmChannels?.humanChannelId(swarm)
+}
+
+function keepHumanPostInGeneral(deps: Readonly<WsDeps>, swarm: string, channelId: string): boolean {
+  return deps.humanInPlaceSwarms?.has(swarm) === true && channelId === swarmGeneralId(deps, swarm)
 }
 
 export type SeedFaultKind = 'unknown_swarm' | 'cross_swarm' | 'undeliverable'
@@ -878,7 +883,7 @@ export function createSwarmCoordinator(stateDir: string, getDeps: () => Readonly
       if (channel?.kind === 'swarm' && channel.swarm !== post.swarm) return 'uncertain'
       const copy = kind === 'answer-copy'
       const human = swarmHumanId(deps, post.swarm)
-      if (copy && (!human || human === chatId)) return 'published'
+      if (copy && (!human || human === chatId || keepHumanPostInGeneral(deps, post.swarm, chatId))) return 'published'
       const destination = copy || kind === 'silent' || kind === 'overdue' || kind === 'uncertain' ? human ?? chatId : chatId
       if (copy) {
         const src = post.meta.channel
@@ -3114,7 +3119,7 @@ function postToChannel(ws: WsLike, channelId: string, channelName: string | unde
   deps.activity?.markPost(from)
 
   const humanChannel = toLabel === 'human' && chHumanId && chHumanId !== channelId &&
-    !directChannelOwner(deps, channelId) ? chHumanId : undefined
+    !directChannelOwner(deps, channelId) && !keepHumanPostInGeneral(deps, channelSwarm, channelId) ? chHumanId : undefined
   const redirect = humanChannel && (!channelName || channelId === chGeneralId)
   const source = channelName ? `#${channelName}` : '#general'
   const where = redirect ? humanChannel : channelId
