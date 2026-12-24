@@ -518,6 +518,23 @@ describe('human bus messages', () => {
     ])
   })
 
+  test('a topic post that opens with a seat name skips the channel dispatcher', () => {
+    const seat = 'opencode@nas642:catalyst-router'
+    const neon = 'agy@nas642:catalyst-neon'
+    const astra = 'codex-photos@nas642:catalyst-astra'
+    const d = deps({ channelDispatch: new ChannelDispatch(new Map([['topic', seat]])), humanMail: new HumanMail() })
+    const h = createWsHandlers(d)
+    register(h, seat)
+    const neonWs = register(h, neon)
+    register(h, astra)
+    const post = (id: string, body: string) =>
+      routeHumanBusMessage(body, { message_id: id, chat_id: 'topic', from_human: 'true' }, sessions, [seat, neon, astra], d)
+    expect(post('n1', 'Neon - even a 100ms solve')).toEqual([neon])
+    expect(msgs(neonWs).find(x => x.content === 'Neon - even a 100ms solve')?.meta).toMatchObject({ to: neon, routed: 'seat-name' })
+    expect(post('n2', 'Astra, what next')).toEqual([astra])
+    expect(post('n3', 'what next for everyone')).toEqual([seat])
+  })
+
   test('dispatch exclusions reject mixed target lists while exact posts still deliver', async () => {
     const coordinator = 'agy@mac:coordinator'
     const excluded = 'claude@nas642:src'
