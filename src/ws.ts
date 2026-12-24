@@ -3281,6 +3281,37 @@ function oneHumanTarget(deps: Readonly<WsDeps> | undefined, meta: ChannelMeta, n
   return undefined
 }
 
+/**
+ * Short seat names are the dash-suffixes of the project part of a session name:
+ * "agy@nas642:catalyst-neon" answers to "catalyst-neon" and "neon". A short name
+ * shared by two seats in the pool names neither. Longest names are tried first,
+ * so "astra-nick -" beats "astra". A bare name needs a separator (-, –, —, comma,
+ * colon) after it; "to <name>" and "@<name>" need only a word boundary.
+ */
+export function seatByLeadingName(content: string, pool: readonly string[]): string | undefined {
+  const owners = new Map<string, Set<string>>()
+  for (const name of pool) {
+    const colon = name.indexOf(':')
+    if (colon < 0) continue
+    const parts = name.slice(colon + 1).toLowerCase().split('-')
+    for (let i = 0; i < parts.length; i++) {
+      const alias = parts.slice(i).join('-')
+      if (alias.length < 3 || !/[a-z]/.test(alias)) continue
+      if (!owners.has(alias)) owners.set(alias, new Set())
+      owners.get(alias)!.add(name)
+    }
+  }
+  const text = content.trimStart().toLowerCase()
+  const aliases = [...owners.keys()].filter(a => owners.get(a)!.size === 1).sort((a, b) => b.length - a.length)
+  for (const alias of aliases) {
+    const esc = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const named = new RegExp(`^(?:to\\s+|@)${esc}(?![\\w-])`).test(text) ||
+      new RegExp(`^${esc}\\s*[-\u2013\u2014,:](?:\\s|$)`).test(text)
+    if (named) return [...owners.get(alias)!][0]
+  }
+  return undefined
+}
+
 /** Live push sessions. Pull-mode and node-only headless agents are not interactive. */
 function interactiveNames(deps: Readonly<WsDeps> | undefined, sessions: SessionManager, pool: readonly string[]): string[] {
   const live = new Set((deps ? deps.sessions : sessions).getSessions().map(s => s.name))
@@ -3671,6 +3702,16 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
     if (deps) deliverNamed(ordered, text, { ...meta, ...replyMeta, to: 'all', all_mode: mode }, deps)
     else for (const n of ordered) send(n, text, { ...meta, ...replyMeta, to: 'all', all_mode: mode })
     return ordered
+  }
+  // In a topic channel, a post that opens with a subscriber's short seat name
+  // ("Neon - ...", "Astra, ...", "To neon ...", "@neon ...") goes to that seat
+  // before any dispatcher or model sees it.
+  const seat = audienceNames ? seatByLeadingName(content, pool) : undefined
+  if (seat) {
+    send(seat, content, { ...meta, ...replyMeta, to: seat, routed: 'seat-name' })
+    deps?.unread?.bump(pool.filter(n => n !== seat))
+    deps?.onRouteNote?.(`routed to ${seat} (named at start)`)
+    return [seat]
   }
   // A bare first word is not an address. `@name` or `name:` is. "11: no" has a colon
   // but matches nobody, so it falls through instead of becoming an error.
