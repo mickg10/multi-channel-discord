@@ -148,6 +148,8 @@ export interface WsDeps {
   readonly channelDispatch?: ChannelDispatch
   /** Channel id → owner session. Used when the dispatcher is offline. */
   readonly channelOwners?: ReadonlyMap<string, string>
+  /** Channel id -> seat that gets untargeted human posts directly, with no dispatcher or model. */
+  readonly channelDefaults?: ReadonlyMap<string, string>
   readonly homeChannels?: ReadonlyMap<string, string>
   /** Delay before premium/standard sessions are woken on an explicit @all. 0 = same turn, cheap first. */
   readonly staggerMs?: number
@@ -3776,6 +3778,18 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
     }
   }
   const channel = meta.chat_id
+  const fallbackSeat = channel ? deps?.channelDefaults?.get(channel) : undefined
+  if (fallbackSeat && deps && members.includes(fallbackSeat)) {
+    if (!liveSession(deps, fallbackSeat) && !deps.inboxes?.target(fallbackSeat)) {
+      const held = hold(fallbackSeat)
+      if (held) return held
+    }
+    if (deliver(deps, fallbackSeat, content, { ...meta, ...replyMeta, to: fallbackSeat, routed: 'channel-default' })) {
+      deps.unread?.bump(pool.filter(n => n !== fallbackSeat))
+      deps.onRouteNote?.(`routed to ${fallbackSeat} (channel default)`)
+      return [fallbackSeat]
+    }
+  }
   const channelSeat = channel && deps?.channelDispatch?.seat(channel)
   if (channel && channelSeat && deps && deps.channelDispatch?.mode(channel) === 'on' && meta.message_id &&
       members.includes(channelSeat) && !pullSessions.has(channelSeat) && !deps.dispatchExclude?.has(channelSeat)) {
