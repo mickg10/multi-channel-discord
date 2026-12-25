@@ -179,6 +179,7 @@ const wakeBudget = new WakeBudget({
 })
 // channelId=session,channelId=session. Owner receives untargeted human posts when the dispatcher is offline.
 const channelOwners = new Map(parseChannelAssignments(process.env.DISCORD_CHANNEL_OWNERS))
+const channelDefaults = new Map(parseChannelAssignments(process.env.DISCORD_CHANNEL_DEFAULTS))
 const channelDispatch = ChannelDispatch.inStateDir(STATE_DIR,
   new Map(parseChannelAssignments(process.env.DISCORD_CHANNEL_DISPATCHERS)),
   new Set((process.env.DISCORD_CHANNEL_DISPATCH_ADMINS ?? '').split(',').map(name => name.trim()).filter(Boolean)))
@@ -338,6 +339,7 @@ const wsHandlers = createWsHandlers(wsDepsRef = {
   dispatcher: process.env.DISCORD_DISPATCHER || undefined,
   channelDispatch,
   channelOwners,
+  channelDefaults,
   homeChannels,
   get agentChannels() { return isBusOrSwarmActive() ? agentChannels : undefined },
   get agentChannelOps() { return isBusOrSwarmActive() ? agentChannelOps : undefined },
