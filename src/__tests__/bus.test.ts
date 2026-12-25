@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, mock } from 'bun:test'
-import { createWsHandlers, parseChannelAssignments, resetBusRateLimit, routeHumanBusMessage } from '../ws.js'
+import { createWsHandlers, HOLD_MS, parseChannelAssignments, resetBusRateLimit, routeHumanBusMessage } from '../ws.js'
 import { CostClasses, HumanMail, Unread } from '../wake.js'
 import { Subscriptions } from '../subscriptions.js'
 import { ChannelDispatch } from '../channel-dispatch.js'
@@ -507,11 +507,13 @@ describe('human bus messages', () => {
     expect(ChannelDispatch.inStateDir(dir, bindings, admins).mode('topic')).toBe('on')
 
     h.close(coordinator as any)
-    expect(post('offline', 'topic')).toEqual([worker])
+    expect(post('offline', 'topic')).toEqual([])
+    expect(msgs(regular).some(frame => frame.content === 'offline')).toBe(false)
     expect(channelDispatch.mode('topic')).toBe('on')
     coordinator = register(h, seat)
+    expect(msgs(coordinator).find(frame => frame.content === 'offline')?.meta).toMatchObject({ routed: 'dispatcher' })
     expect(post('back', 'topic')).toEqual([seat])
-    expect(dispatch(coordinator, 'offline').success).toBe(false)
+    expect(dispatch(coordinator, 'offline').success).toBe(true)
     expect(logs.map(line => JSON.parse(line)).filter(log => log.event === 'channel_dispatch')).toEqual([
       expect.objectContaining({ name: seat, reason: 'channel=topic mode=off' }),
       expect.objectContaining({ name: admin, reason: 'channel=topic mode=on' }),
@@ -533,6 +535,46 @@ describe('human bus messages', () => {
     expect(msgs(neonWs).find(x => x.content === 'Neon - even a 100ms solve')?.meta).toMatchObject({ to: neon, routed: 'seat-name' })
     expect(post('n2', 'Astra, what next')).toEqual([astra])
     expect(post('n3', 'what next for everyone')).toEqual([seat])
+  })
+
+  test('a post for a reconnecting seat or dispatcher waits for it instead of fanning out', async () => {
+    const seat = 'opencode@nas642:catalyst-router'
+    const neon = 'agy@nas642:catalyst-neon'
+    const grok = 'grok@nas642:catalyst-grok'
+    const d = deps({ channelDispatch: new ChannelDispatch(new Map([['topic', seat]])), humanMail: new HumanMail() })
+    const h = createWsHandlers(d)
+    const r = register(h, seat)
+    const n = register(h, neon)
+    const g = register(h, grok)
+    h.close(r as any); h.close(n as any)
+    const post = (id: string, body: string) =>
+      routeHumanBusMessage(body, { message_id: id, chat_id: 'topic', from_human: 'true' }, sessions, [seat, neon, grok], d)
+    expect(post('named', 'Neon - ask carbon')).toEqual([])
+    expect(post('plain', 'what next')).toEqual([])
+    expect(msgs(g).some(x => x.type === 'message')).toBe(false)
+    const neon2 = register(h, neon)
+    expect(msgs(neon2).find(x => x.content === 'Neon - ask carbon')?.meta).toMatchObject({ to: neon, routed: 'seat-name' })
+    const seat2 = register(h, seat)
+    expect(msgs(seat2).find(x => x.content === 'what next')?.meta).toMatchObject({ to: seat, routed: 'dispatcher' })
+    expect(msgs(g).some(x => x.type === 'message')).toBe(false)
+  })
+
+  test('a held post routes normally once the hold expires', async () => {
+    const seat = 'opencode@nas642:catalyst-router'
+    const grok = 'grok@nas642:catalyst-grok'
+    const d = deps({ channelDispatch: new ChannelDispatch(new Map([['topic', seat]])), humanMail: new HumanMail() })
+    const h = createWsHandlers(d)
+    const r = register(h, seat)
+    const g = register(h, grok)
+    h.close(r as any)
+    const realSetTimeout = globalThis.setTimeout
+    let fire: (() => void) | undefined
+    globalThis.setTimeout = ((fn: () => void, ms: number) => { if (ms === HOLD_MS) { fire = fn; return { unref() {} } } return realSetTimeout(fn, ms) }) as any
+    try {
+      expect(routeHumanBusMessage('what next', { message_id: 'late', chat_id: 'topic', from_human: 'true' }, sessions, [seat, grok], d)).toEqual([])
+    } finally { globalThis.setTimeout = realSetTimeout }
+    fire!()
+    expect(msgs(g).find(x => x.content === 'what next')?.meta).toMatchObject({ routed: 'interactive' })
   })
 
   test('dispatch exclusions reject mixed target lists while exact posts still deliver', async () => {
