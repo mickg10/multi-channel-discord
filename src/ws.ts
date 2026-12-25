@@ -1984,6 +1984,7 @@ function handleRegister(
   }
   ws.send(JSON.stringify(response))
   deps.onSessionChange?.()
+  releaseHeldPosts(actualName)
 }
 
 function handleDeregister(ws: WsLike, deps: Readonly<WsDeps>): void {
@@ -3312,6 +3313,35 @@ export function seatByLeadingName(content: string, pool: readonly string[]): str
   return undefined
 }
 
+/** How long a human post waits for an offline named seat or channel dispatcher. */
+export const HOLD_MS = 120_000
+const heldPosts = new Map<string, Map<string, { retry: () => void; timer: ReturnType<typeof setTimeout> }>>()
+const heldExpired = new Set<string>()
+
+function holdHumanPost(name: string, messageId: string, retry: () => void): void {
+  const forName = heldPosts.get(name) ?? new Map()
+  heldPosts.set(name, forName)
+  if (forName.has(messageId)) return
+  const timer = setTimeout(() => {
+    forName.delete(messageId)
+    heldExpired.add(messageId)
+    try { retry() } finally { heldExpired.delete(messageId) }
+  }, HOLD_MS)
+  timer.unref?.()
+  forName.set(messageId, { retry, timer })
+}
+
+/** Route posts that were waiting for `name`, now that it is registered. */
+export function releaseHeldPosts(name: string): void {
+  const forName = heldPosts.get(name)
+  if (!forName) return
+  heldPosts.delete(name)
+  for (const { retry, timer } of forName.values()) {
+    clearTimeout(timer)
+    retry()
+  }
+}
+
 /** Live push sessions. Pull-mode and node-only headless agents are not interactive. */
 function interactiveNames(deps: Readonly<WsDeps> | undefined, sessions: SessionManager, pool: readonly string[]): string[] {
   const live = new Set((deps ? deps.sessions : sessions).getSessions().map(s => s.name))
@@ -3707,6 +3737,22 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
   // ("Neon - ...", "Astra, ...", "To neon ...", "@neon ...") goes to that seat
   // before any dispatcher or model sees it.
   const seat = audienceNames ? seatByLeadingName(content, pool) : undefined
+  // A named subscriber or the channel dispatcher that is reconnecting (a network
+  // flap drops every seat on a host for a few seconds) gets the post when it
+  // re-registers, instead of the post fanning out to whoever is still live.
+  const hold = (name: string): string[] | undefined => {
+    if (!deps || !meta.message_id || heldExpired.has(meta.message_id)) return undefined
+    holdHumanPost(name, meta.message_id, () => routeHumanBusMessage(content, meta, sessions, audienceNames, deps, swarm))
+    deps.onRouteNote?.(`held for ${name} (offline; delivered when it reconnects, or routed normally in ${HOLD_MS / 1000}s)`)
+    return []
+  }
+  if (!seat && audienceNames && deps) {
+    const offline = seatByLeadingName(content, audienceNames.filter(n => !liveSession(deps, n) && !deps.inboxes?.target(n)))
+    if (offline && seatByLeadingName(content, audienceNames) === offline) {
+      const held = hold(offline)
+      if (held) return held
+    }
+  }
   if (seat) {
     send(seat, content, { ...meta, ...replyMeta, to: seat, routed: 'seat-name' })
     deps?.unread?.bump(pool.filter(n => n !== seat))
@@ -3742,6 +3788,12 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
       deps.onRouteNote?.(`routed to ${channelSeat}`)
       return [channelSeat]
     }
+  }
+  if (channel && channelSeat && deps && deps.channelDispatch?.mode(channel) === 'on' && meta.message_id &&
+      !deps.inboxes?.target(channelSeat) && !liveSession(deps, channelSeat) && !pullSessions.has(channelSeat) &&
+      !deps.dispatchExclude?.has(channelSeat)) {
+    const held = hold(channelSeat)
+    if (held) return held
   }
   if (!channelSeat && configured && deps?.coordinator?.enabled(effectiveSwarm) && meta.message_id && meta.chat_id) {
     const master = deps.coordinator.accept(effectiveSwarm, meta.message_id, content, { ...meta, ...replyMeta }, audienceNames !== undefined)
