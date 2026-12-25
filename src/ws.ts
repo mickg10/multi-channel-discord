@@ -3778,18 +3778,6 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
     }
   }
   const channel = meta.chat_id
-  const fallbackSeat = channel ? deps?.channelDefaults?.get(channel) : undefined
-  if (fallbackSeat && deps && members.includes(fallbackSeat)) {
-    if (!liveSession(deps, fallbackSeat) && !deps.inboxes?.target(fallbackSeat)) {
-      const held = hold(fallbackSeat)
-      if (held) return held
-    }
-    if (deliver(deps, fallbackSeat, content, { ...meta, ...replyMeta, to: fallbackSeat, routed: 'channel-default' })) {
-      deps.unread?.bump(pool.filter(n => n !== fallbackSeat))
-      deps.onRouteNote?.(`routed to ${fallbackSeat} (channel default)`)
-      return [fallbackSeat]
-    }
-  }
   const channelSeat = channel && deps?.channelDispatch?.seat(channel)
   if (channel && channelSeat && deps && deps.channelDispatch?.mode(channel) === 'on' && meta.message_id &&
       members.includes(channelSeat) && !pullSessions.has(channelSeat) && !deps.dispatchExclude?.has(channelSeat)) {
@@ -3801,6 +3789,19 @@ export function routeHumanBusMessage(content: string, meta: ChannelMeta, session
       deps.unread?.bump(pool.filter(name => name !== channelSeat))
       deps.onRouteNote?.(`routed to ${channelSeat}`)
       return [channelSeat]
+    }
+  }
+  // No live dispatcher: the channel's default seat gets the post with no model involved.
+  const fallbackSeat = channel ? deps?.channelDefaults?.get(channel) : undefined
+  if (fallbackSeat && deps && members.includes(fallbackSeat)) {
+    if (!liveSession(deps, fallbackSeat) && !deps.inboxes?.target(fallbackSeat)) {
+      const held = hold(fallbackSeat)
+      if (held) return held
+    }
+    if (deliver(deps, fallbackSeat, content, { ...meta, ...replyMeta, to: fallbackSeat, routed: 'channel-default' })) {
+      deps.unread?.bump(pool.filter(n => n !== fallbackSeat))
+      deps.onRouteNote?.(`routed to ${fallbackSeat} (channel default)`)
+      return [fallbackSeat]
     }
   }
   if (channel && channelSeat && deps && deps.channelDispatch?.mode(channel) === 'on' && meta.message_id &&

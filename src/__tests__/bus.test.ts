@@ -577,7 +577,7 @@ describe('human bus messages', () => {
     expect(msgs(g).find(x => x.content === 'what next')?.meta).toMatchObject({ routed: 'interactive' })
   })
 
-  test('a channel default seat gets untargeted posts with no dispatcher or model', () => {
+  test('a channel default seat gets untargeted posts when the dispatcher is offline', () => {
     const router = 'opencode@nas642:catalyst-router'
     const neonTt = 'agy@nas642:catalyst-neon-tt'
     const neon = 'agy@nas642:catalyst-neon'
@@ -591,9 +591,10 @@ describe('human bus messages', () => {
     register(h, neon)
     const post = (id: string, body: string) =>
       routeHumanBusMessage(body, { message_id: id, chat_id: 'topic', from_human: 'true' }, sessions, [router, neonTt, neon], d)
+    expect(post('d', 'Status?')).toEqual([router])
+    h.close(r as any)
     expect(post('s', 'Status?')).toEqual([neonTt])
     expect(msgs(t).find(x => x.content === 'Status?')?.meta).toMatchObject({ routed: 'channel-default' })
-    expect(msgs(r).some(x => x.type === 'message')).toBe(false)
     expect(post('n', 'Neon - ask carbon')).toEqual([neon])
     expect(post('o', 'Status?')).toEqual([neonTt])
     routeHumanBusMessage('elsewhere', { message_id: 'e', chat_id: 'other', from_human: 'true' }, sessions, [router, neonTt], d)
